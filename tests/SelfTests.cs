@@ -1,0 +1,1903 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32;
+
+namespace DiskTriage
+{
+    public static class SelfTests
+    {
+        public static int RunAll()
+        {
+            string sandbox = Path.Combine(Path.GetTempPath(), "DiskTriage_TestSandbox");
+            string junctionPath = Path.Combine(sandbox, "fake_cache\\evil_junction");
+            int passed = 0;
+            int failed = 0;
+
+            Console.WriteLine("Песочница тестов: " + sandbox);
+
+            try
+            {
+                CleanupSandboxSafe(sandbox, junctionPath);
+                Directory.CreateDirectory(sandbox);
+
+                RunTest("1. Red-Zone: система, секреты, криптокошельки, Windows\\Installer/Fonts, пути редакторов и автосейвы",
+                    delegate { TestRedZone(sandbox); }, ref passed, ref failed);
+
+                RunTest("2. Red-Zone: имя пользователя Music/Desktop НЕ даёт false-positive + Telegram user_data#2/#3",
+                    delegate { TestRedZoneEdgeCases(); }, ref passed, ref failed);
+
+                RunTest("3. Junction-ловушка (mklink /J — FastScanner + SafeDeleter не трогают цель)",
+                    delegate { TestJunctionTrap(sandbox, junctionPath); }, ref passed, ref failed);
+
+                RunTest("4. DryRun точно считает байты/файлы, не удаляет и не завышает DeletedDirs при пропусках",
+                    delegate { TestDryRun(sandbox); }, ref passed, ref failed);
+
+                RunTest("5. Clean защищает свежий Temp по LastWriteTimeUtc И CreationTimeUtc + автосейвы в Temp",
+                    delegate { TestCleanAndFreshTempAndDesignerAutosaves(sandbox); }, ref passed, ref failed);
+
+                RunTest("6. FastScanner respectRedZone=true (чистка) vs respectRedZone=false (InspectOnly) + TopFiles любого размера",
+                    delegate { TestFastScannerRespectRedZone(sandbox); }, ref passed, ref failed);
+
+                RunTest("7. EnsureLongPath с '/' + TryParseLocalizedSize с пробелами/NBSP + ReadOnly сохранность",
+                    delegate { TestUtilitiesAndReadOnly(sandbox); }, ref passed, ref failed);
+
+                RunTest("8. HtmlReportGenerator: UTF-8, сортировка ALERT перед OK, секция программ",
+                    delegate { TestHtmlReport(sandbox); }, ref passed, ref failed);
+
+                RunTest("9. Winapp2Parser: игнор RegKey/Default=True, блок Red-Zone, ExcludeKey, детекция",
+                    delegate { TestWinapp2Parser(sandbox); }, ref passed, ref failed);
+
+                RunTest("10. DuplicateFinder: 3-ступенчатый поиск + защита от удаления всех копий группы",
+                    delegate { TestDuplicateFinder(sandbox); }, ref passed, ref failed);
+
+                RunTest("11. ProgramUninstaller: MsiExec /I -> /X и разбор путей с пробелами",
+                    delegate { TestProgramUninstaller(); }, ref passed, ref failed);
+
+                RunTest("12. SecurityRemediation: hosts с бэкапом, безопасный Defender $env и белый список Run/RunOnce",
+                    delegate { TestSecurityRemediation(sandbox); }, ref passed, ref failed);
+
+                RunTest("13. TrustStore и бэкап/восстановление исключений Defender (trusted.ini, CanRemediate=false, парсинг снимка, Add-MpPreference $env)",
+                    delegate { TestTrustStoreAndDefenderBackup(sandbox); }, ref passed, ref failed);
+
+                RunTest("14. WritableDataDirectory: рабочая папка без остатка .tmp и переход на запасную при запрете записи",
+                    delegate { TestWritableDataDirectory(sandbox); }, ref passed, ref failed);
+
+                RunTest("15. CleanupProfilesAndSettings: settings.ini и профили очистки (Normal, Gaming, Developer, MediaDesign)",
+                    delegate { TestCleanupProfilesAndSettings(sandbox); }, ref passed, ref failed);
+
+                RunTest("16. CleanJournalAndRestorePoint: CSV-журнал с UTF-8 BOM, экранирование, HTML-отчёт и санитаризация Checkpoint-Computer",
+                    delegate { TestCleanJournalAndRestorePoint(sandbox); }, ref passed, ref failed);
+
+                RunTest("17. AppGameDetector: парсеры Steam/Epic, классификация Unity/Unreal/репак/портативная, фильтр мусора и дедупликация",
+                    delegate { TestAppGameDetectorAndLaunchers(sandbox); }, ref passed, ref failed);
+
+                RunTest("18. AppGameSafety: жёсткий блок системных/облачных/контейнерных путей, junction-защита и удаление в песочнице с CSV",
+                    delegate { TestAppGameSafetyAndRemoval(sandbox); }, ref passed, ref failed);
+            }
+            finally
+            {
+                CleanupSandboxSafe(sandbox, junctionPath);
+            }
+
+            Console.WriteLine(string.Format("\nИТОГ ТЕСТОВ: пройдено {0}, провалено {1}", passed, failed));
+            return failed == 0 ? 0 : 1;
+        }
+
+        private static void RunTest(string name, Action action, ref int passed, ref int failed)
+        {
+            try
+            {
+                action();
+                Console.WriteLine("[PASS] " + name);
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[FAIL] " + name + " -> " + ex.Message);
+                failed++;
+            }
+        }
+
+        private static void TestRedZone(string sandbox)
+        {
+            string[] mustBlock = new string[]
+            {
+                @"C:\Users\User\Desktop\report.docx",
+                @"C:\Users\User\Documents\budget.xlsx",
+                @"C:\Users\User\Яндекс.Диск\project.psd",
+                @"C:\Users\User\Creative Cloud Files\brand.ai",
+                @"D:\Documents\file.tmp",
+                @"D:\OneDrive\photo.tmp",
+                @"C:\Users\User",
+                @"C:\Users\User\AppData",
+                @"C:\Users\User\AppData\Local",
+                @"C:\Users\User\AppData\Roaming",
+                @"C:\Users\User\AppData\LocalLow",
+                @"C:\Windows\System32\cmd.exe",
+                @"C:\Windows\System32 \cmd.exe",
+                @"\\.\C:\Windows\System32\cmd.exe",
+                @"\??\C:\Windows\System32\cmd.exe",
+                @"\\localhost\C$\Windows\System32\cmd.exe",
+                @"C:\Windows\WinSxS\amd64_something",
+                @"C:\Windows\Installer\1a2b3c.msi",
+                @"C:\ProgramData\Package Cache\{guid}\pkg.exe",
+                @"C:\Windows\servicing\Packages\a.mum",
+                @"C:\Windows\Fonts\arial.ttf",
+                @"C:\Users\User\AppData\Local\Microsoft\Windows\Fonts\Inter.ttf",
+                @"C:\Windows\SoftwareDistribution\DataStore\DataStore.edb",
+                @"C:\ProgramData\Microsoft\Search\Data\Applications\Windows\Windows.edb",
+                @"C:\ProgramData\Microsoft\Crypto\RSA\key",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies-journal",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Login Data-journal",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Local Extension Settings\nkbihfbeogaeaoehlefnkodbefgpgknn\000003.log",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Sync Extension Settings\abc\0001.ldb",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Bookmarks",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\History-journal",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Preferences",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\IndexedDB\db",
+                @"C:\Users\User\NTUSER.DAT",
+                @"C:\Users\User\AppData\Local\Microsoft\Windows\UsrClass.dat",
+                @"C:\Users\User\.ssh\id_rsa",
+                @"C:\Temp\id_ed25519",
+                @"C:\Temp\cert.pem",
+                @"C:\Temp\private.key",
+                @"C:\Temp\vpn.ovpn",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\key_datas",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\maps",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\D877F783D5D3EF8C",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\template\key",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\temp_session\secret",
+                @"C:\Users\User\AppData\Roaming\Mozilla\Firefox\Profiles\abc\logins.json",
+                @"C:\Users\User\OneDrive\photo.jpg",
+                @"C:\Users\User\AppData\Local\Temp\..\Desktop\hack.txt",
+                @"C:\Temp\vault.kdbx",
+                @"C:\Temp\wallet.dat",
+                // Автосейвы, восстановление, пресеты графических/CAD-редакторов и облачные кэши
+                @"C:\Users\User\AppData\Local\Adobe\InDesign\Version 19.0\ru_RU\Caches\InDesign Recovery\rec.tmp",
+                @"C:\Users\User\AppData\Roaming\Adobe\Adobe Photoshop 2024\AutoRecover\doc.psb",
+                @"C:\Users\User\AppData\Roaming\Adobe\Adobe Photoshop 2024\Adobe Photoshop 2024 Settings\Actions Palette.psp",
+                @"C:\Users\User\AppData\Roaming\Adobe\CameraRaw\Settings\my.xmp",
+                @"C:\Users\User\AppData\Roaming\Figma\DesktopProfile\v1\data",
+                @"C:\Users\User\AppData\Roaming\Figma\Desktop\state.bin",
+                @"C:\Users\User\AppData\Roaming\Blender Foundation\Blender\4.2\config\startup.blend",
+                @"C:\Users\User\AppData\Local\Google\DriveFS\12345\content_cache\d1\file",
+                @"C:\Users\User\AppData\Local\Yandex\YandexDisk2\cache.db",
+                @"C:\Users\User\AppData\Local\Temp\quit.blend",
+                @"C:\Users\User\AppData\Local\Temp\scene_autosave.blend",
+                @"C:\Users\User\AppData\Local\Temp\plan.sv$",
+                @"C:\Users\User\AppData\Local\Temp\plan.ac$",
+                @"C:\Users\User\AppData\Local\Temp\AutoBackup_of_logo.cdr",
+                @"C:\Users\User\AppData\Local\Temp\Backup_of_banner.tmp",
+                @"C:\Users\User\AppData\Local\Temp\drawing.abk",
+                @"C:\Users\User\AppData\Local\Temp\contract.docx",
+                @"C:\Users\User\AppData\Local\Temp\invoice.pdf",
+                @"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Resolve Disk Database\db.bin"
+            };
+
+            for (int i = 0; i < mustBlock.Length; i++)
+            {
+                string reason;
+                if (!SafeDeleter.IsRedZonePath(mustBlock[i], out reason))
+                {
+                    throw new Exception("Red-Zone НЕ заблокировал путь: " + mustBlock[i]);
+                }
+            }
+
+            string[] mustAllow = new string[]
+            {
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data\f_00001",
+                @"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Cache\maps\tile.png",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data\cache\file.jpg",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data\media_cache\clip.mp4",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\temp\x.tmp",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\temp_data\x.tmp",
+                @"C:\Program Files (x86)\Steam\appcache\httpcache\item.bin",
+                @"C:\Program Files (x86)\Steam\steamapps\shadercache\730\foz.bin",
+                @"C:\Users\User\AppData\Local\Adobe\CameraRaw\Cache2\raw_cache.dat",
+                @"C:\Users\User\AppData\Roaming\Figma\Cache\f_0001",
+                @"C:\Windows\Logs\CBS\CbsPersist_2025.log",
+                @"C:\Windows\Logs\DISM\dism_log.txt",
+                Path.Combine(sandbox, "cache_ok\\file.tmp")
+            };
+
+            for (int i = 0; i < mustAllow.Length; i++)
+            {
+                string reason;
+                if (SafeDeleter.IsRedZonePath(mustAllow[i], out reason))
+                {
+                    throw new Exception("Red-Zone ошибочно заблокировал безопасный путь: " + mustAllow[i] + " (" + reason + ")");
+                }
+            }
+
+            // Практическая попытка удаления InDesign Recovery и Cookies внутри песочницы
+            string fakeRecovery = Path.Combine(sandbox, "InDesign Recovery");
+            Directory.CreateDirectory(fakeRecovery);
+            string precious = Path.Combine(fakeRecovery, "doc_state.tmp");
+            File.WriteAllText(precious, "designer-recovery-data");
+
+            CleanupItem badItem = new CleanupItem();
+            badItem.Id = "test_red";
+            badItem.Name = "RedTest";
+            badItem.Zone = RiskZone.Green;
+            badItem.ActionType = CleanupActionType.DeleteDirectoryContents;
+            CleanupTarget t = new CleanupTarget();
+            t.Path = fakeRecovery;
+            badItem.Targets.Add(t);
+            badItem.AllowedRoots.Add(fakeRecovery);
+
+            CleanSummary res = SafeDeleter.Execute("C:\\", new List<CleanupItem> { badItem }, false, CancellationToken.None, null, null, Path.Combine(sandbox, "t1_journal.csv"));
+            if (!File.Exists(precious))
+            {
+                throw new Exception("Файл внутри тестового InDesign Recovery был удалён!");
+            }
+            if (res.TotalBlockedRedZone == 0)
+            {
+                throw new Exception("Счётчик TotalBlockedRedZone должен быть > 0");
+            }
+        }
+
+        private static void TestRedZoneEdgeCases()
+        {
+            string reason;
+            // Имя пользователя "Music" или "Desktop" не должно блокировать кэши внутри AppData!
+            string userMusicTemp = @"C:\Users\Music\AppData\Local\Temp\old_cache.tmp";
+            if (SafeDeleter.IsRedZonePath(userMusicTemp, out reason))
+            {
+                throw new Exception("False-positive на имени пользователя Music: " + reason);
+            }
+            string userDesktopChrome = @"C:\Users\Desktop\AppData\Local\Google\Chrome\User Data\Default\Cache\f_01";
+            if (SafeDeleter.IsRedZonePath(userDesktopChrome, out reason))
+            {
+                throw new Exception("False-positive на имени пользователя Desktop: " + reason);
+            }
+            // Но реальная папка Music внутри профиля обязана блокироваться!
+            if (!SafeDeleter.IsRedZonePath(@"C:\Users\Music\Music\track.mp3", out reason))
+            {
+                throw new Exception("Реальная папка C:\\Users\\Music\\Music не заблокирована!");
+            }
+
+            // Telegram мультиаккаунт user_data#2, user_data#3
+            string[] tgAllow = new string[]
+            {
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data#2\cache\img.jpg",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data#3\media_cache\vid.mp4",
+                @"C:\Users\User\AppData\Roaming\AyuGram Desktop\tdata\user_data#12\cache\a.bin"
+            };
+            for (int i = 0; i < tgAllow.Length; i++)
+            {
+                if (SafeDeleter.IsRedZonePath(tgAllow[i], out reason))
+                {
+                    throw new Exception("Red-Zone ошибочно заблокировал Telegram мультиаккаунт: " + tgAllow[i] + " (" + reason + ")");
+                }
+            }
+
+            string[] tgBlock = new string[]
+            {
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data#2",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data#2\settings",
+                @"C:\Users\User\AppData\Roaming\Telegram Desktop\tdata\user_data#abc\cache\x.tmp"
+            };
+            for (int i = 0; i < tgBlock.Length; i++)
+            {
+                if (!SafeDeleter.IsRedZonePath(tgBlock[i], out reason))
+                {
+                    throw new Exception("Red-Zone НЕ заблокировал опасный путь Telegram: " + tgBlock[i]);
+                }
+            }
+        }
+
+        private static void TestJunctionTrap(string sandbox, string junctionPath)
+        {
+            string secretDir = Path.Combine(sandbox, "secret_vault");
+            string cacheDir = Path.Combine(sandbox, "fake_cache");
+            Directory.CreateDirectory(secretDir);
+            Directory.CreateDirectory(cacheDir);
+
+            string secretFile = Path.Combine(secretDir, "secret_keys.tmp");
+            File.WriteAllText(secretFile, "DO_NOT_DELETE_SECRET_CONTENT");
+
+            string junkFile = Path.Combine(cacheDir, "normal_junk.tmp");
+            File.WriteAllBytes(junkFile, new byte[2048]);
+
+            string mklinkOut;
+            int code = SystemInspectors.RunProcessCapture("cmd.exe", string.Format("/c mklink /J \"{0}\" \"{1}\"", junctionPath, secretDir), 10000, out mklinkOut);
+            if (code != 0 || !NativeWin32.IsReparsePointPath(junctionPath))
+            {
+                throw new Exception("Не удалось создать тестовый Junction через mklink /J: " + mklinkOut);
+            }
+
+            // 1. Проверяем FastScanner
+            long bytes;
+            long files;
+            long skippedRecent;
+            long skippedRed;
+            long skippedReparse;
+            FastScanner.MeasureDirectorySafe(cacheDir, "*", true, 0, DateTime.MaxValue, true, null, 0, CancellationToken.None,
+                out bytes, out files, out skippedRecent, out skippedRed, out skippedReparse);
+
+            if (skippedReparse < 1)
+            {
+                throw new Exception("FastScanner не зафиксировал ReparsePoint!");
+            }
+            if (files != 1 || bytes != 2048)
+            {
+                throw new Exception(string.Format("FastScanner зашёл в Junction! Ожидался 1 файл (2048 Б), получено {0} ({1} Б)", files, bytes));
+            }
+
+            // 2. Проверяем SafeDeleter (боевой режим внутри песочницы)
+            CleanupItem item = new CleanupItem();
+            item.Id = "test_junction";
+            item.Name = "JunctionCacheTest";
+            item.Zone = RiskZone.Green;
+            item.ActionType = CleanupActionType.DeleteDirectoryContents;
+            CleanupTarget t = new CleanupTarget();
+            t.Path = cacheDir;
+            item.Targets.Add(t);
+            item.AllowedRoots.Add(cacheDir);
+
+            CleanSummary summary = SafeDeleter.Execute("C:\\", new List<CleanupItem> { item }, false, CancellationToken.None, null, null, Path.Combine(sandbox, "t3_journal.csv"));
+            if (!File.Exists(secretFile))
+            {
+                throw new Exception("КРИТИЧЕСКИЙ ПРОВАЛ: секретный файл за Junction был удалён!");
+            }
+            if (File.ReadAllText(secretFile) != "DO_NOT_DELETE_SECRET_CONTENT")
+            {
+                throw new Exception("Содержимое секретного файла за Junction повреждено!");
+            }
+            if (File.Exists(junkFile))
+            {
+                throw new Exception("Обычный мусорный файл в кэше должен был удалиться.");
+            }
+            if (summary.TotalSkippedReparse < 1)
+            {
+                throw new Exception("SafeDeleter должен зафиксировать пропуск ReparsePoint.");
+            }
+        }
+
+        private static void TestDryRun(string sandbox)
+        {
+            string dir = Path.Combine(sandbox, "dry_run_cache");
+            Directory.CreateDirectory(dir);
+            string f1 = Path.Combine(dir, "a.bin");
+            string f2 = Path.Combine(dir, "b.bin");
+            string subOld = Path.Combine(dir, "sub_old");
+            string subKeep = Path.Combine(dir, "sub_keep");
+            Directory.CreateDirectory(subOld);
+            Directory.CreateDirectory(subKeep);
+            string f3 = Path.Combine(subOld, "c.bin");
+            string fFresh = Path.Combine(subKeep, "fresh.bin");
+
+            File.WriteAllBytes(f1, new byte[4096]);
+            File.WriteAllBytes(f2, new byte[6144]);
+            File.WriteAllBytes(f3, new byte[5120]);
+            File.WriteAllBytes(fFresh, new byte[1024]);
+
+            DateTime oldTime = DateTime.UtcNow.AddHours(-72);
+            File.SetCreationTimeUtc(f1, oldTime);
+            File.SetLastWriteTimeUtc(f1, oldTime);
+            File.SetCreationTimeUtc(f2, oldTime);
+            File.SetLastWriteTimeUtc(f2, oldTime);
+            File.SetCreationTimeUtc(f3, oldTime);
+            File.SetLastWriteTimeUtc(f3, oldTime);
+            Directory.SetCreationTimeUtc(subOld, oldTime);
+            Directory.SetLastWriteTimeUtc(subOld, oldTime);
+            Directory.SetCreationTimeUtc(subKeep, oldTime);
+            Directory.SetLastWriteTimeUtc(subKeep, oldTime);
+
+            long expectedBytes = 4096 + 6144 + 5120;
+
+            CleanupItem item = new CleanupItem();
+            item.Id = "test_dry";
+            item.Name = "DryRunTest";
+            item.Zone = RiskZone.Green;
+            item.ActionType = CleanupActionType.DeleteDirectoryContents;
+            item.MinAgeHours = 24;
+            CleanupTarget t = new CleanupTarget();
+            t.Path = dir;
+            item.Targets.Add(t);
+            item.AllowedRoots.Add(dir);
+
+            CleanSummary summary = SafeDeleter.Execute("C:\\", new List<CleanupItem> { item }, true, CancellationToken.None, null);
+            if (!summary.DryRun)
+            {
+                throw new Exception("Флаг DryRun в summary не установлен.");
+            }
+            if (summary.TotalFreedBytes != expectedBytes || summary.TotalDeletedFiles != 3)
+            {
+                throw new Exception(string.Format("Неверный подсчёт DryRun: ожидалось {0} Б / 3 файла, получено {1} Б / {2} файлов",
+                    expectedBytes, summary.TotalFreedBytes, summary.TotalDeletedFiles));
+            }
+            // subOld полностью очистится (DeletedDirs=1), а subKeep содержит свежий файл — НЕ должен считаться удаляемой папкой!
+            if (summary.TotalDeletedDirs != 1)
+            {
+                throw new Exception("DryRun неверно посчитал DeletedDirs для папки с пропущенным файлом: получено " + summary.TotalDeletedDirs);
+            }
+            if (!File.Exists(f1) || !File.Exists(f2) || !File.Exists(f3) || !File.Exists(fFresh))
+            {
+                throw new Exception("DryRun удалил файл(ы)!");
+            }
+        }
+
+        private static void TestCleanAndFreshTempAndDesignerAutosaves(string sandbox)
+        {
+            string tempDir = Path.Combine(sandbox, "temp_age_test");
+            Directory.CreateDirectory(tempDir);
+
+            string oldFile = Path.Combine(tempDir, "old_cache.tmp");
+            string freshWriteFile = Path.Combine(tempDir, "fresh_write.tmp");
+            string freshCreatedOldMtime = Path.Combine(tempDir, "unpacked_installer_old_mtime.tmp");
+            string blenderAutosave = Path.Combine(tempDir, "quit.blend");
+            string autocadAutosave = Path.Combine(tempDir, "floorplan.sv$");
+            string corelAutosave = Path.Combine(tempDir, "AutoBackup_of_logo.cdr");
+            string freshEmptySub = Path.Combine(tempDir, "fresh_installer_dir");
+            Directory.CreateDirectory(freshEmptySub);
+
+            File.WriteAllBytes(oldFile, new byte[8192]);
+            File.WriteAllBytes(freshWriteFile, new byte[3072]);
+            File.WriteAllBytes(freshCreatedOldMtime, new byte[4096]);
+            File.WriteAllBytes(blenderAutosave, new byte[5000]);
+            File.WriteAllBytes(autocadAutosave, new byte[6000]);
+            File.WriteAllBytes(corelAutosave, new byte[7000]);
+
+            DateTime oldTime = DateTime.UtcNow.AddHours(-72);
+            // Старый файл (старые и CreationTime, и LastWriteTime) — должен удалиться
+            File.SetCreationTimeUtc(oldFile, oldTime);
+            File.SetLastWriteTimeUtc(oldFile, oldTime);
+
+            // Свежий по LastWriteTime — должен остаться
+            File.SetLastWriteTimeUtc(freshWriteFile, DateTime.UtcNow.AddMinutes(-30));
+
+            // КЕЙС РАСПАКОВКИ УСТАНОВЩИКА: LastWriteTime старый (3 года назад), но CreationTime — только что!
+            File.SetLastWriteTimeUtc(freshCreatedOldMtime, DateTime.UtcNow.AddYears(-3));
+            File.SetCreationTimeUtc(freshCreatedOldMtime, DateTime.UtcNow.AddMinutes(-5));
+
+            // Автосейвы графических/CAD-редакторов старше 72ч в Temp — ВСЕ обязаны выжить благодаря Red-Zone!
+            File.SetCreationTimeUtc(blenderAutosave, oldTime);
+            File.SetLastWriteTimeUtc(blenderAutosave, oldTime);
+            File.SetCreationTimeUtc(autocadAutosave, oldTime);
+            File.SetLastWriteTimeUtc(autocadAutosave, oldTime);
+            File.SetCreationTimeUtc(corelAutosave, oldTime);
+            File.SetLastWriteTimeUtc(corelAutosave, oldTime);
+
+            CleanupItem item = new CleanupItem();
+            item.Id = "test_temp";
+            item.Name = "TempAgeTest";
+            item.Zone = RiskZone.Green;
+            item.ActionType = CleanupActionType.DeleteDirectoryContents;
+            item.MinAgeHours = 24;
+            CleanupTarget t = new CleanupTarget();
+            t.Path = tempDir;
+            item.Targets.Add(t);
+            item.AllowedRoots.Add(tempDir);
+
+            CleanSummary summary = SafeDeleter.Execute("C:\\", new List<CleanupItem> { item }, false, CancellationToken.None, null, null, Path.Combine(sandbox, "t5_journal.csv"));
+            if (File.Exists(oldFile))
+            {
+                throw new Exception("Старый Temp-файл (>24ч) не был удалён.");
+            }
+            if (!File.Exists(freshWriteFile))
+            {
+                throw new Exception("Свежий Temp-файл (<24ч по LastWriteTime) был удалён!");
+            }
+            if (!File.Exists(freshCreatedOldMtime))
+            {
+                throw new Exception("КРИТИЧНО: распакованный файл со свежим CreationTimeUtc и старым LastWriteTimeUtc был удалён!");
+            }
+            if (!File.Exists(blenderAutosave) || !File.Exists(autocadAutosave) || !File.Exists(corelAutosave))
+            {
+                throw new Exception("КРИТИЧНО: автосейв (Blender/AutoCAD/Corel) в Temp был удалён!");
+            }
+            if (!Directory.Exists(freshEmptySub))
+            {
+                throw new Exception("Свежая пустая подпапка (<24ч) в Temp была удалена!");
+            }
+            if (summary.TotalDeletedFiles != 1 || summary.TotalFreedBytes != 8192 || summary.TotalSkippedRecent < 2 || summary.TotalBlockedRedZone < 3)
+            {
+                throw new Exception(string.Format("Неверные счётчики Clean: deleted={0}, bytes={1}, recent={2}, redZone={3}",
+                    summary.TotalDeletedFiles, summary.TotalFreedBytes, summary.TotalSkippedRecent, summary.TotalBlockedRedZone));
+            }
+        }
+
+        private static void TestFastScannerRespectRedZone(string sandbox)
+        {
+            string dir = Path.Combine(sandbox, "scanner_redzone_sync");
+            Directory.CreateDirectory(dir);
+            string normalCache = Path.Combine(dir, "tile.bin");
+            string psdFile = Path.Combine(dir, "banner.psd");
+            File.WriteAllBytes(normalCache, new byte[2000]);
+            File.WriteAllBytes(psdFile, new byte[50000]);
+
+            // 1. Очищаемая категория (InspectOnly = false → respectRedZone = true): НЕ должна считать banner.psd!
+            CleanupItem cleanItem = new CleanupItem();
+            cleanItem.Id = "test_clean_sync";
+            cleanItem.Name = "CleanSync";
+            cleanItem.InspectOnly = false;
+            CleanupTarget t1 = new CleanupTarget();
+            t1.Path = dir;
+            cleanItem.Targets.Add(t1);
+            cleanItem.AllowedRoots.Add(dir);
+
+            FastScanner.EstimateSingleItem(cleanItem, null, null, CancellationToken.None);
+            if (cleanItem.EstimatedBytes != 2000 || cleanItem.EstimatedFiles != 1 || cleanItem.SkippedRedZoneFiles < 1)
+            {
+                throw new Exception(string.Format("FastScanner (respectRedZone=true) неверно оценил: bytes={0}, files={1}, red={2}",
+                    cleanItem.EstimatedBytes, cleanItem.EstimatedFiles, cleanItem.SkippedRedZoneFiles));
+            }
+            if (cleanItem.TopFiles.Count != 1 || !cleanItem.TopFiles[0].Path.EndsWith("tile.bin", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("TopFiles должен собирать файлы любого размера (<10 МБ) и исключать Red-Zone!");
+            }
+
+            // 2. Обзорная категория (InspectOnly = true → respectRedZone = false): ДОЛЖНА видеть оба файла (52000 Б)!
+            CleanupItem inspectItem = new CleanupItem();
+            inspectItem.Id = "test_inspect_sync";
+            inspectItem.Name = "InspectSync";
+            inspectItem.InspectOnly = true;
+            CleanupTarget t2 = new CleanupTarget();
+            t2.Path = dir;
+            inspectItem.Targets.Add(t2);
+            inspectItem.AllowedRoots.Add(dir);
+
+            FastScanner.EstimateSingleItem(inspectItem, null, null, CancellationToken.None);
+            if (inspectItem.EstimatedBytes != 52000 || inspectItem.EstimatedFiles != 2)
+            {
+                throw new Exception(string.Format("FastScanner (InspectOnly=true) обнулил обзорную категорию: bytes={0}, files={1}",
+                    inspectItem.EstimatedBytes, inspectItem.EstimatedFiles));
+            }
+        }
+
+        private static void TestUtilitiesAndReadOnly(string sandbox)
+        {
+            // EnsureLongPath с прямыми слэшами '/'
+            string lp = FormatHelper.EnsureLongPath("C:/Users/User/AppData/Local/Temp");
+            if (lp != "\\\\?\\C:\\Users\\User\\AppData\\Local\\Temp")
+            {
+                throw new Exception("EnsureLongPath не нормализовал '/' в '\\': " + lp);
+            }
+
+            // TryParseLocalizedSize с пробелами/NBSP разделителей тысяч
+            long parsed;
+            if (!SystemInspectors.TryParseLocalizedSize("Использовано: 1 024,5 МБ", out parsed) || parsed != (long)(1024.5 * 1024 * 1024))
+            {
+                throw new Exception("TryParseLocalizedSize не распарсил '1 024,5 МБ': " + parsed);
+            }
+            if (!SystemInspectors.TryParseLocalizedSize("Used: 1\u00A0250.5 MB", out parsed) || parsed != (long)(1250.5 * 1024 * 1024))
+            {
+                throw new Exception("TryParseLocalizedSize не распарсил NBSP '1\\u00A0250.5 MB': " + parsed);
+            }
+
+            // Проверяем ResolveAfterEffectsDiskCacheSubdir: НИКОГДА не возвращает родителя (Temp / Work), только <parent>\Adobe\After Effects
+            string fakeWork = Path.Combine(sandbox, "ae_work_root");
+            Directory.CreateDirectory(fakeWork);
+            string fakeRootDrive = FormatHelper.NormalizeDriveRoot(fakeWork);
+            // Пока подпапки Adobe\After Effects нет — обязано вернуть null (не родительский fakeWork!)
+            if (CleanupCatalog.ResolveAfterEffectsDiskCacheSubdir(fakeWork, fakeRootDrive) != null)
+            {
+                throw new Exception("ResolveAfterEffectsDiskCacheSubdir вернул родительскую папку без подпапки Adobe\\After Effects!");
+            }
+            string aeChild = Path.Combine(fakeWork, "Adobe\\After Effects");
+            Directory.CreateDirectory(aeChild);
+            string resolvedAe = CleanupCatalog.ResolveAfterEffectsDiskCacheSubdir(fakeWork, fakeRootDrive);
+            if (!string.Equals(resolvedAe, aeChild, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("ResolveAfterEffectsDiskCacheSubdir вернул неверный путь: " + (resolvedAe ?? "null"));
+            }
+
+            // Сохранность атрибута ReadOnly у непустой папки при попытке TryRemoveEmptyDirectory
+            string roDir = Path.Combine(sandbox, "readonly_nonempty");
+            Directory.CreateDirectory(roDir);
+            File.WriteAllText(Path.Combine(roDir, "keep.tmp"), "x");
+            File.SetAttributes(roDir, File.GetAttributes(roDir) | FileAttributes.ReadOnly);
+
+            int rmErr;
+            bool removed = NativeWin32.TryRemoveEmptyDirectory(roDir, out rmErr);
+            if (removed)
+            {
+                throw new Exception("Непустая папка не должна была удалиться!");
+            }
+            bool stillReadOnly = (File.GetAttributes(roDir) & FileAttributes.ReadOnly) != 0;
+            File.SetAttributes(roDir, FileAttributes.Normal);
+            if (!stillReadOnly)
+            {
+                throw new Exception("TryRemoveEmptyDirectory снял атрибут ReadOnly с непустой папки!");
+            }
+        }
+
+        private static void TestHtmlReport(string sandbox)
+        {
+            ScanResult scan = new ScanResult();
+            scan.DriveRoot = "C:\\";
+            scan.DriveBefore = new DriveUsageInfo { DriveRoot = "C:\\", TotalBytes = 1000L * 1024 * 1024 * 1024, FreeBytes = 80L * 1024 * 1024 * 1024 };
+            scan.DriveAfter = new DriveUsageInfo { DriveRoot = "C:\\", TotalBytes = 1000L * 1024 * 1024 * 1024, FreeBytes = 230L * 1024 * 1024 * 1024 };
+            scan.InstalledPrograms.Add(new InstalledProgramEntry
+            {
+                DisplayName = "Adobe Photoshop 2024",
+                DisplayVersion = "25.0",
+                Publisher = "Adobe",
+                EstimatedSizeBytes = 6L * 1024 * 1024 * 1024,
+                HasMultipleVersions = true
+            });
+
+            CleanSummary clean = new CleanSummary();
+            clean.DryRun = false;
+            clean.DriveBefore = scan.DriveBefore;
+            clean.DriveAfter = scan.DriveAfter;
+            clean.TotalFreedBytes = 150L * 1024 * 1024 * 1024;
+            clean.Items.Add(new CleanItemResult
+            {
+                ItemId = "green_temp",
+                ItemName = "Временные файлы Windows",
+                Zone = RiskZone.Green,
+                DeletedFiles = 420,
+                FreedBytes = 150L * 1024 * 1024 * 1024,
+                Message = "Освобождено 150 ГБ"
+            });
+
+            SecurityReport sec = new SecurityReport();
+            sec.DefenderEnabled = true;
+            sec.RealTimeProtectionEnabled = true;
+            sec.DefenderStatusText = "Антивирус: Вкл, защита: Вкл";
+            sec.Verdict = "Обнаружены риски (требуется ручная проверка)";
+            // Добавляем 30 OK-записей ПЕРЕД критическим ALERT — сортировка обязана вынести ALERT в топ-25!
+            for (int i = 0; i < 30; i++)
+            {
+                sec.Findings.Add(new SecurityFinding { Severity = "OK", Category = "Тест", Title = "OK_" + i });
+            }
+            sec.Findings.Add(new SecurityFinding { Severity = "ALERT", Category = "Исключения Defender", Title = "CRITICAL_EXCLUSION_ALERT" });
+
+            string htmlPath = Path.Combine(sandbox, "test_report.html");
+            HtmlReportGenerator.SaveReport(htmlPath, scan, clean, sec);
+
+            if (!File.Exists(htmlPath))
+            {
+                throw new Exception("HTML-файл отчёта не создан.");
+            }
+            string content = File.ReadAllText(htmlPath, Encoding.UTF8);
+            string[] mustContain = new string[]
+            {
+                "charset=\"UTF-8\"",
+                "<svg",
+                "БЫЛО",
+                "СТАЛО",
+                "личные файлы",
+                "Временные файлы Windows",
+                "Adobe Photoshop 2024",
+                "несколько версий",
+                "CRITICAL_EXCLUSION_ALERT"
+            };
+            for (int i = 0; i < mustContain.Length; i++)
+            {
+                if (content.IndexOf(mustContain[i], StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    throw new Exception("В HTML-отчёте отсутствует обязательный фрагмент: " + mustContain[i]);
+                }
+            }
+        }
+
+        private static void TestWinapp2Parser(string sandbox)
+        {
+            string appCache = Path.Combine(sandbox, "winapp2_app\\cache");
+            string subKeepDir = Path.Combine(appCache, "keep_dir");
+            string wildProfileDir = Path.Combine(appCache, "profiles\\p1");
+            string wildKeepSub = Path.Combine(wildProfileDir, "keep");
+            Directory.CreateDirectory(appCache);
+            Directory.CreateDirectory(subKeepDir);
+            Directory.CreateDirectory(wildKeepSub);
+
+            string junkLog = Path.Combine(appCache, "old.log");
+            string keepDb = Path.Combine(appCache, "important.db");
+            string keepSubFile = Path.Combine(subKeepDir, "nested.log");
+            string wildJunk = Path.Combine(wildProfileDir, "temp.log");
+            string wildKeepDb = Path.Combine(wildProfileDir, "profile_keep.db");
+            string wildKeepNested = Path.Combine(wildKeepSub, "inside_keep.log");
+            File.WriteAllBytes(junkLog, new byte[2048]);
+            File.WriteAllBytes(keepDb, new byte[4096]);
+            File.WriteAllBytes(keepSubFile, new byte[1024]);
+            File.WriteAllBytes(wildJunk, new byte[1536]);
+            File.WriteAllBytes(wildKeepDb, new byte[3072]);
+            File.WriteAllBytes(wildKeepNested, new byte[1024]);
+
+            string userProf = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string desktopDir = Path.Combine(userProf, "Desktop");
+            string downloadsDir = Path.Combine(userProf, "Downloads");
+            string localTempDir = Path.Combine(userProf, "AppData\\Local\\Temp");
+            string localMsDir = Path.Combine(userProf, "AppData\\Local\\Microsoft");
+            string driveRoot = FormatHelper.NormalizeDriveRoot(sandbox);
+
+            string ini =
+                "; test winapp2\r\n" +
+                "[RegOnly Rule *]\r\n" +
+                "Section=Test\r\n" +
+                "DetectFile=" + appCache + "\r\n" +
+                "Default=True\r\n" +
+                "RegKey1=HKCU\\Software\\FakeApp\\MRU\r\n" +
+                "\r\n" +
+                "[RedZone Rule *]\r\n" +
+                "Section=Test\r\n" +
+                "DetectFile=" + appCache + "\r\n" +
+                "Default=True\r\n" +
+                "FileKey1=" + desktopDir + "|*.*|RECURSE\r\n" +
+                "\r\n" +
+                "[BroadContainers REMOVESELF *]\r\n" +
+                "Section=Test\r\n" +
+                "DetectFile=" + appCache + "\r\n" +
+                "FileKey1=%WinDir%\\Temp|*.*|REMOVESELF\r\n" +
+                "FileKey2=" + localTempDir + "|*.*|REMOVESELF\r\n" +
+                "FileKey3=" + localMsDir + "|*.*|REMOVESELF\r\n" +
+                "FileKey4=" + downloadsDir + "|*.*|REMOVESELF\r\n" +
+                "FileKey5=C:drive_relative_bad|*.*|RECURSE\r\n" +
+                "\r\n" +
+                "[Undetected App *]\r\n" +
+                "Section=Test\r\n" +
+                "DetectFile=" + Path.Combine(sandbox, "does_not_exist_xyz") + "\r\n" +
+                "FileKey1=" + appCache + "|*.log\r\n" +
+                "\r\n" +
+                "[Good App Cache *]\r\n" +
+                "LangSecRef=3024\r\n" +
+                "DetectOS=6.1|\r\n" +
+                "DetectFile=" + appCache + "\r\n" +
+                "Default=True\r\n" +
+                "RegKey1=HKCU\\Software\\ShouldBeIgnored\r\n" +
+                "FileKey1=" + appCache + "|*.*|RECURSE\r\n" +
+                "ExcludeKey1=FILE|" + appCache + "|important.db\r\n" +
+                "ExcludeKey2=PATH|" + subKeepDir + "|*\r\n" +
+                "ExcludeKey3=FILE|" + Path.Combine(appCache, "profiles\\*") + "|profile_keep.db\r\n" +
+                "ExcludeKey4=PATH|" + Path.Combine(appCache, "profiles\\*\\keep") + "|*.*\r\n";
+
+            List<string> profiles = new List<string> { userProf };
+            List<CleanupItem> parsed = Winapp2Parser.ParseFromText(ini, driveRoot, profiles, true);
+
+            if (parsed.Count != 1)
+            {
+                throw new Exception("Ожидалось ровно 1 валидное правило Winapp2 (RegOnly, RedZone, BroadContainers и Undetected должны отброситься), получено: " + parsed.Count);
+            }
+
+            CleanupItem rule = parsed[0];
+            if (rule.Source != CleanupSource.Winapp2 || rule.DefaultChecked || rule.IsChecked || rule.Zone != RiskZone.Yellow)
+            {
+                throw new Exception("Правило Winapp2 нарушило политику безопасности (должно быть Source=Winapp2, Zone=Yellow, DefaultChecked=false)!");
+            }
+            if (!string.Equals(rule.Name, "Good App Cache", StringComparison.Ordinal))
+            {
+                throw new Exception("Неверное имя правила Winapp2: " + rule.Name);
+            }
+
+            // Проверяем FastScanner + ExcludeKey (включая wildcards * в пути): должен видеть ТОЛЬКО old.log (2048) и temp.log (1536) = 3584 Б
+            FastScanner.EstimateSingleItem(rule, null, null, CancellationToken.None);
+            if (rule.EstimatedFiles != 2 || rule.EstimatedBytes != (2048 + 1536))
+            {
+                throw new Exception(string.Format("FastScanner не учёл ExcludeKey/wildcard: ожидалось 2 файла (3584 Б), получено {0} ({1} Б)",
+                    rule.EstimatedFiles, rule.EstimatedBytes));
+            }
+
+            // Проверяем SafeDeleter + ExcludeKey: old.log и temp.log удаляются, все исключённые файлы ОБЯЗАНЫ выжить!
+            CleanSummary summary = SafeDeleter.Execute(driveRoot, new List<CleanupItem> { rule }, false, CancellationToken.None, null, null, Path.Combine(sandbox, "t9_journal.csv"));
+            if (File.Exists(junkLog) || File.Exists(wildJunk))
+            {
+                throw new Exception("Файлы old.log/temp.log по правилу Winapp2 не были удалены.");
+            }
+            if (!File.Exists(keepDb) || !File.Exists(keepSubFile) || !File.Exists(wildKeepDb) || !File.Exists(wildKeepNested))
+            {
+                throw new Exception("КРИТИЧНО: ExcludeKey (буквальный или с wildcard в пути) не защитил файл!");
+            }
+            if (summary.TotalDeletedFiles != 2 || summary.TotalFreedBytes != (2048 + 1536))
+            {
+                throw new Exception("Неверные счётчики SafeDeleter для Winapp2: " + summary.TotalDeletedFiles + " / " + summary.TotalFreedBytes);
+            }
+
+            // Проверяем валидацию UpdateFromGitHub (HTTPS, нет '..', расширение .ini)
+            string dlMsg;
+            if (Winapp2Parser.UpdateFromGitHub("http://example.com/Winapp2.ini", Path.Combine(sandbox, "ok.ini"), out dlMsg, CancellationToken.None))
+            {
+                throw new Exception("UpdateFromGitHub разрешил небезопасный HTTP URL!");
+            }
+            if (Winapp2Parser.UpdateFromGitHub("https://example.com/Winapp2.ini", Path.Combine(sandbox, "..\\evil.ini"), out dlMsg, CancellationToken.None))
+            {
+                throw new Exception("UpdateFromGitHub разрешил path traversal '..'!");
+            }
+            if (Winapp2Parser.UpdateFromGitHub("https://example.com/Winapp2.ini", Path.Combine(sandbox, "evil.exe"), out dlMsg, CancellationToken.None))
+            {
+                throw new Exception("UpdateFromGitHub разрешил сохранение не в .ini!");
+            }
+        }
+
+        private static void TestDuplicateFinder(string sandbox)
+        {
+            // Создаём временную песочницу вне AppData\Local (т.к. DuplicateFinder намеренно защищает AppData и ProgramData!)
+            string dupDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonDocuments),
+                "DiskTriage_DupTest_" + System.Diagnostics.Process.GetCurrentProcess().Id);
+            try
+            {
+                Directory.CreateDirectory(dupDir);
+            }
+            catch
+            {
+                dupDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "_DiskTriage_DupTest_" + System.Diagnostics.Process.GetCurrentProcess().Id);
+                Directory.CreateDirectory(dupDir);
+            }
+
+            try
+            {
+                string subDir = Path.Combine(dupDir, "copy_folder");
+                Directory.CreateDirectory(subDir);
+
+                // Генерируем 200 КБ (> 128 КБ, чтобы проверить и частичный 64+64 КБ SHA-256, и полный SHA-256)
+                byte[] payloadA = new byte[200 * 1024];
+                byte[] payloadB = new byte[200 * 1024];
+                for (int i = 0; i < payloadA.Length; i++)
+                {
+                    payloadA[i] = (byte)((i * 31 + 7) & 0xFF);
+                    payloadB[i] = payloadA[i];
+                }
+                // Отличается в середине файла (после 64 КБ и до последних 64 КБ!) — проверка Этапа 3 (полный SHA-256)!
+                payloadB[100 * 1024] ^= 0x55;
+
+                string origFile = Path.Combine(dupDir, "video_orig.bin");
+                string copyFile = Path.Combine(subDir, "video_copy.bin");
+                string midDiffFile = Path.Combine(dupDir, "video_mid_diff.bin");
+
+                File.WriteAllBytes(origFile, payloadA);
+                File.WriteAllBytes(copyFile, payloadA);
+                File.WriteAllBytes(midDiffFile, payloadB);
+
+                // Создаём NTFS hardlink на origFile — он НЕ должен считаться дубликатом!
+                string hardlinkFile = Path.Combine(subDir, "video_hardlink.bin");
+                string mkOut;
+                int hlCode = SystemInspectors.RunProcessCapture("cmd.exe", string.Format("/c mklink /H \"{0}\" \"{1}\"", hardlinkFile, origFile), 10000, out mkOut);
+
+                File.SetLastWriteTimeUtc(origFile, DateTime.UtcNow.AddDays(-5));
+                File.SetLastWriteTimeUtc(copyFile, DateTime.UtcNow.AddDays(-1));
+
+                DuplicateScanResult res = DuplicateFinder.FindDuplicates(dupDir, 64 * 1024, DuplicateScanScope.CustomFolder, CancellationToken.None, null);
+                if (res.Groups.Count != 1)
+                {
+                    throw new Exception("Ожидалась ровно 1 группа точных дубликатов (midDiffFile не должен попасть!), получено: " + res.Groups.Count);
+                }
+                if (res.Groups[0].Files.Count != 2 || res.TotalWastedBytes != 200 * 1024)
+                {
+                    throw new Exception("Неверный состав группы дубликатов (hardlink должен игнорироваться!): " + res.Groups[0].Files.Count + " / " + res.TotalWastedBytes);
+                }
+                if (hlCode == 0 && res.SkippedHardlinks < 1)
+                {
+                    throw new Exception("DuplicateFinder не зафиксировал пропуск NTFS hardlink!");
+                }
+                if (!res.Groups[0].Files[0].IsRecommendedOriginal || !string.Equals(res.Groups[0].Files[0].Path, origFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new Exception("Самый старый файл должен быть отмечен как IsRecommendedOriginal!");
+                }
+
+                // ЖЁСТКИЙ ИНВАРИАНТ #1: попытка удалить ВСЕ копии в группе обязана быть заблокирована!
+                DuplicateRecycleResult blocked = DuplicateFinder.MoveDuplicatesToRecycleBin(
+                    res,
+                    new List<string> { origFile, copyFile },
+                    CancellationToken.None,
+                    null);
+
+                if (blocked.Success || blocked.MovedCount != 0)
+                {
+                    throw new Exception("КРИТИЧНО: DuplicateFinder разрешил удалить ВСЕ копии в группе!");
+                }
+                if (!File.Exists(origFile) || !File.Exists(copyFile))
+                {
+                    throw new Exception("При заблокированной операции файлы не должны были исчезнуть!");
+                }
+
+                // ЖЁСТКИЙ ИНВАРИАНТ #2: если оригинал уже исчез с диска, повторный вызов на том же scanResult НЕ должен удалять последнюю копию!
+                File.Delete(origFile);
+                DuplicateRecycleResult blockedStale = DuplicateFinder.MoveDuplicatesToRecycleBin(
+                    res,
+                    new List<string> { copyFile },
+                    CancellationToken.None,
+                    null);
+                if (blockedStale.Success || blockedStale.MovedCount != 0 || !File.Exists(copyFile))
+                {
+                    throw new Exception("КРИТИЧНО: DuplicateFinder удалил последнюю оставшуюся копию при устаревшем scanResult!");
+                }
+
+                // Защита облачных папок, AppData, ProgramData и баз/ключей в DuplicateFinder
+                string[] mustProtectDup = new string[]
+                {
+                    @"C:\Users\User\OneDrive\video.mp4",
+                    @"C:\Users\User\OneDrive - Company\archive.zip",
+                    @"C:\Users\User\Dropbox\clip.mov",
+                    @"C:\Users\User\Яндекс.Диск\photo.jpg",
+                    @"D:\Google Drive\file.bin",
+                    @"C:\Users\User\AppData\Local\Discord\app.asar",
+                    @"C:\Users\User\AppData\Roaming\App\lib.dll",
+                    @"C:\ProgramData\SomeApp\data.bin",
+                    @"D:\Work\1cbase.1cd",
+                    @"D:\Work\catalog.lrcat",
+                    @"D:\Work\vpn.ovpn",
+                    Path.Combine(sandbox, "inside_appdata_temp.bin")
+                };
+                for (int i = 0; i < mustProtectDup.Length; i++)
+                {
+                    if (!DuplicateFinder.IsSystemProtectedPath(mustProtectDup[i]))
+                    {
+                        throw new Exception("DuplicateFinder НЕ защитил путь: " + mustProtectDup[i]);
+                    }
+                }
+                if (DuplicateFinder.IsSystemProtectedPath(@"C:\Users\User\Downloads\movie_copy.mkv"))
+                {
+                    throw new Exception("DuplicateFinder ошибочно заблокировал обычную папку Downloads!");
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (Directory.Exists(dupDir)) Directory.Delete(dupDir, true);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void TestProgramUninstaller()
+        {
+            string exe;
+            string args;
+
+            // 1. MsiExec /I -> /X
+            if (!ProgramUninstaller.ParseUninstallCommand("MsiExec.exe /I{12345678-1234-1234-1234-1234567890AB}", out exe, out args))
+            {
+                throw new Exception("Не удалось разобрать команду MsiExec.");
+            }
+            if (!string.Equals(exe, "MsiExec.exe", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(args, "/X{12345678-1234-1234-1234-1234567890AB}", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("MsiExec /I не заменился на /X: exe=" + exe + ", args=" + args);
+            }
+
+            // 2. Путь в кавычках с пробелами
+            if (!ProgramUninstaller.ParseUninstallCommand("\"C:\\Program Files\\My App\\unins000.exe\" /VERYSILENT", out exe, out args))
+            {
+                throw new Exception("Не удалось разобрать путь в кавычках.");
+            }
+            if (exe != @"C:\Program Files\My App\unins000.exe" || args != "/VERYSILENT")
+            {
+                throw new Exception("Неверный разбор пути в кавычках: exe=" + exe + ", args=" + args);
+            }
+
+            // 3. Путь БЕЗ кавычек с пробелами + аргументы
+            if (!ProgramUninstaller.ParseUninstallCommand("C:\\Program Files (x86)\\Old Soft\\uninstall.exe /S --keep", out exe, out args))
+            {
+                throw new Exception("Не удалось разобрать путь без кавычек с пробелами.");
+            }
+            if (exe != @"C:\Program Files (x86)\Old Soft\uninstall.exe" || args != "/S --keep")
+            {
+                throw new Exception("Неверный разбор пути без кавычек: exe=" + exe + ", args=" + args);
+            }
+
+            // 4. MsiExec -i "{GUID}" + мусорные символы без краша + блокировка quiet-only без allowQuiet
+            if (!ProgramUninstaller.ParseUninstallCommand("msiexec -i \"{ABCD-1234}\"", out exe, out args) ||
+                !string.Equals(args, "/X \"{ABCD-1234}\"", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("MsiExec -i с кавычками не преобразовался в /X: " + args);
+            }
+            ProgramUninstaller.ParseUninstallCommand("bad<path>|x.exe /u", out exe, out args);
+
+            InstalledProgramEntry quietOnly = new InstalledProgramEntry();
+            quietOnly.DisplayName = "SilentApp";
+            quietOnly.UninstallString = "";
+            quietOnly.QuietUninstallString = "\"C:\\App\\uninst.exe\" /S";
+            if (!ProgramUninstaller.IsQuietOnly(quietOnly))
+            {
+                throw new Exception("IsQuietOnly должен возвращать true для quiet-only программы.");
+            }
+            string qErr;
+            if (ProgramUninstaller.LaunchUninstaller(quietOnly, out qErr))
+            {
+                throw new Exception("LaunchUninstaller без allowQuiet не должен молча запускать QuietUninstallString!");
+            }
+        }
+
+        private static void TestSecurityRemediation(string sandbox)
+        {
+            // 1. Изолированный тест CommentHostsLineInFile в песочнице (боевой hosts не затрагивается!)
+            string fakeHosts = Path.Combine(sandbox, "hosts_test");
+            string origContent =
+                "# Test hosts header\r\n" +
+                "127.0.0.1 localhost\r\n" +
+                "0.0.0.0 update.microsoft.com\r\n" +
+                "127.0.0.1 dev.local\r\n";
+            File.WriteAllText(fakeHosts, origContent, new UTF8Encoding(false));
+
+            string msg;
+            if (!SecurityTriage.CommentHostsLineInFile(fakeHosts, "0.0.0.0 update.microsoft.com", out msg))
+            {
+                throw new Exception("CommentHostsLineInFile не закомментировал целевую строку: " + msg);
+            }
+
+            string bakPath = fakeHosts + ".disktriage.bak";
+            if (!File.Exists(bakPath))
+            {
+                throw new Exception("Не создан резервный файл hosts.disktriage.bak!");
+            }
+            string bakText = File.ReadAllText(bakPath, Encoding.UTF8);
+            if (bakText.IndexOf("0.0.0.0 update.microsoft.com", StringComparison.Ordinal) < 0 ||
+                bakText.IndexOf("# [DiskTriage disabled]", StringComparison.Ordinal) >= 0)
+            {
+                throw new Exception("Бэкап hosts.disktriage.bak не содержит исходное содержимое!");
+            }
+
+            string updatedText = File.ReadAllText(fakeHosts, Encoding.UTF8);
+            if (updatedText.IndexOf("# [DiskTriage disabled] 0.0.0.0 update.microsoft.com", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("Целевая строка hosts не получила префикс # [DiskTriage disabled]!");
+            }
+            if (updatedText.IndexOf("\n127.0.0.1 localhost", StringComparison.Ordinal) < 0 ||
+                updatedText.IndexOf("\n127.0.0.1 dev.local", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("Соседние строки hosts были повреждены!");
+            }
+            if (updatedText.IndexOf("# [DiskTriage disabled] 127.0.0.1 dev.local", StringComparison.Ordinal) >= 0)
+            {
+                throw new Exception("Лишняя строка dev.local была ошибочно закомментирована!");
+            }
+
+            // Повторный вызов для уже закомментированной строки должен вернуть false
+            if (SecurityTriage.CommentHostsLineInFile(fakeHosts, "0.0.0.0 update.microsoft.com", out msg))
+            {
+                throw new Exception("Повторное комментирование уже закомментированной строки должно возвращать false!");
+            }
+
+            // 2. Проверка BuildDefenderRemovalCommand (строго через $env:DT_EXCL_VALUE, без подстановки сырой строки)
+            string cmdPath = SecurityTriage.BuildDefenderRemovalCommand(SecurityRemediationKind.RemoveDefenderExclusionPath);
+            string cmdProc = SecurityTriage.BuildDefenderRemovalCommand(SecurityRemediationKind.RemoveDefenderExclusionProcess);
+            string cmdExt = SecurityTriage.BuildDefenderRemovalCommand(SecurityRemediationKind.RemoveDefenderExclusionExtension);
+            string cmdNone = SecurityTriage.BuildDefenderRemovalCommand(SecurityRemediationKind.None);
+
+            if (cmdPath.IndexOf("Remove-MpPreference -ExclusionPath $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0 ||
+                cmdProc.IndexOf("Remove-MpPreference -ExclusionProcess $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0 ||
+                cmdExt.IndexOf("Remove-MpPreference -ExclusionExtension $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("BuildDefenderRemovalCommand не использует безопасную переменную $env:DT_EXCL_VALUE!");
+            }
+            if (!string.IsNullOrEmpty(cmdNone))
+            {
+                throw new Exception("BuildDefenderRemovalCommand(None) должен возвращать пустую строку!");
+            }
+
+            // 3. Проверка строгого белого списка веток реестра Run/RunOnce
+            RegistryHive hive;
+            string subKey;
+            string[] allowedRunKeys = new string[]
+            {
+                @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+                @"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"
+            };
+            for (int i = 0; i < allowedRunKeys.Length; i++)
+            {
+                if (!SecurityTriage.IsAllowedStartupRunKey(allowedRunKeys[i], out hive, out subKey))
+                {
+                    throw new Exception("Белый список Run/RunOnce отклонил валидную ветку: " + allowedRunKeys[i]);
+                }
+            }
+
+            string[] forbiddenRunKeys = new string[]
+            {
+                "",
+                @"HKLM\SYSTEM\CurrentControlSet\Services",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\SubKey",
+                @"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\..\Policies",
+                @"HKCR\exefile\shell\open\command"
+            };
+            for (int i = 0; i < forbiddenRunKeys.Length; i++)
+            {
+                if (SecurityTriage.IsAllowedStartupRunKey(forbiddenRunKeys[i], out hive, out subKey))
+                {
+                    throw new Exception("КРИТИЧНО: белый список Run/RunOnce пропустил постороннюю ветку: " + forbiddenRunKeys[i]);
+                }
+            }
+
+            // 4. Негативная проверка ApplyRemediations: блокировка постороннего реестра и системного PID
+            SecurityFinding badReg = new SecurityFinding();
+            badReg.Title = "EvilReg";
+            badReg.RemediationKind = SecurityRemediationKind.RemoveStartupRunValue;
+            badReg.RemediationTarget = @"HKLM\SYSTEM\CurrentControlSet\Services";
+            badReg.RemediationSubTarget = "FakeVal";
+
+            SecurityFinding badPid = new SecurityFinding();
+            badPid.Title = "SystemPid";
+            badPid.RemediationKind = SecurityRemediationKind.TerminateProcess;
+            badPid.RemediationTarget = "4";
+            badPid.RemediationSubTarget = "System";
+
+            SecurityRemediationSummary badSum = SecurityTriage.ApplyRemediations(
+                new List<SecurityFinding> { badReg, badPid },
+                CancellationToken.None);
+            if (badSum.TotalAttempted != 2 || badSum.Succeeded != 0 || badSum.Failed != 2)
+            {
+                throw new Exception("ApplyRemediations не заблокировал опасные цели (посторонний реестр / PID 4)!");
+            }
+        }
+
+        private static void TestTrustStoreAndDefenderBackup(string sandbox)
+        {
+            string trustFile = Path.Combine(sandbox, "trusted.ini");
+
+            SecurityFinding exclPath = new SecurityFinding();
+            exclPath.Severity = "ALERT";
+            exclPath.Category = "Исключения Defender";
+            exclPath.Title = "Найдено исключение антивируса: [Paths] C:\\Dev\\Мои проекты";
+            exclPath.RemediationKind = SecurityRemediationKind.RemoveDefenderExclusionPath;
+            exclPath.RemediationTarget = @"C:\Dev\Мои проекты";
+
+            SecurityFinding exclProc = new SecurityFinding();
+            exclProc.Severity = "WARN";
+            exclProc.Category = "Исключения Defender";
+            exclProc.Title = "Найдено исключение антивируса: [Processes] my tool.exe";
+            exclProc.RemediationKind = SecurityRemediationKind.RemoveDefenderExclusionProcess;
+            exclProc.RemediationTarget = "my tool.exe";
+
+            SecurityFinding runItem = new SecurityFinding();
+            runItem.Severity = "ALERT";
+            runItem.Category = "Автозагрузка";
+            runItem.Title = "[HKCU\\Run] CustomHelper";
+            runItem.RemediationKind = SecurityRemediationKind.RemoveStartupRunValue;
+            runItem.RemediationTarget = @"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+            runItem.RemediationSubTarget = "CustomHelper";
+
+            SecurityFinding hostsItem = new SecurityFinding();
+            hostsItem.Severity = "WARN";
+            hostsItem.Category = "Файл hosts";
+            hostsItem.Title = "Запись в hosts: 127.0.0.1 dev.local";
+            hostsItem.RemediationKind = SecurityRemediationKind.CommentHostsEntry;
+            hostsItem.RemediationTarget = "127.0.0.1 dev.local";
+
+            SecurityFinding taskItem = new SecurityFinding();
+            taskItem.Severity = "WARN";
+            taskItem.Category = "Планировщик задач";
+            taskItem.Title = "Подозрительная задача: \\MyTask";
+            taskItem.RemediationKind = SecurityRemediationKind.DisableScheduledTask;
+            taskItem.RemediationTarget = @"\MyTask";
+
+            // 1. Запись и чтение TrustStore в песочнице
+            if (!TrustStore.AddTrusted(exclPath, trustFile) ||
+                !TrustStore.AddTrusted(runItem, trustFile) ||
+                !TrustStore.AddTrusted(hostsItem, trustFile))
+            {
+                throw new Exception("TrustStore.AddTrusted вернул false для валидной находки!");
+            }
+            if (!File.Exists(trustFile))
+            {
+                throw new Exception("Файл trusted.ini не был создан!");
+            }
+
+            HashSet<string> loaded = TrustStore.Load(trustFile);
+            if (loaded.Count != 3)
+            {
+                throw new Exception("Неверное число записей в trusted.ini: ожидалось 3, получено " + loaded.Count);
+            }
+            if (!TrustStore.IsTrusted(exclPath, trustFile) || !TrustStore.IsTrusted(runItem, trustFile) || !TrustStore.IsTrusted(hostsItem, trustFile))
+            {
+                throw new Exception("TrustStore.IsTrusted не распознал сохранённые находки!");
+            }
+            if (TrustStore.IsTrusted(exclProc, trustFile) || TrustStore.IsTrusted(taskItem, trustFile))
+            {
+                throw new Exception("TrustStore.IsTrusted ошибочно пометил недоверенную находку!");
+            }
+
+            // 2. Проверка ApplyToReport + CanRemediate == false + ComputeVerdict
+            SecurityReport rep = new SecurityReport();
+            rep.Findings.Add(exclPath);
+            rep.Findings.Add(runItem);
+            rep.Findings.Add(hostsItem);
+            TrustStore.ApplyToReport(rep, trustFile);
+            SecurityTriage.ComputeVerdict(rep);
+
+            if (!exclPath.IsTrusted || exclPath.Severity != "OK" || exclPath.CanRemediate)
+            {
+                throw new Exception("Доверенная находка должна иметь IsTrusted=true, Severity=OK и CanRemediate=false!");
+            }
+            if (!runItem.IsTrusted || runItem.Severity != "OK" || runItem.CanRemediate)
+            {
+                throw new Exception("Доверенная запись Run должна иметь IsTrusted=true, Severity=OK и CanRemediate=false!");
+            }
+            if (!string.Equals(rep.Verdict, "Чисто", StringComparison.Ordinal))
+            {
+                throw new Exception("Доверенные находки не должны влиять на вердикт ALERT/WARN, получено: " + rep.Verdict);
+            }
+
+            // Убираем из доверенных и проверяем восстановление исходного Severity и CanRemediate
+            if (!TrustStore.RemoveTrusted(exclPath, trustFile))
+            {
+                throw new Exception("TrustStore.RemoveTrusted не удалил запись!");
+            }
+            TrustStore.ApplyToReport(rep, trustFile);
+            SecurityTriage.ComputeVerdict(rep);
+            if (exclPath.IsTrusted || exclPath.Severity != "ALERT" || !exclPath.CanRemediate)
+            {
+                throw new Exception("После RemoveTrusted исходные Severity=ALERT и CanRemediate=true не восстановились!");
+            }
+            if (rep.Verdict.IndexOf("риск", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                throw new Exception("После снятия доверия вердикт должен снова отражать ALERT, получено: " + rep.Verdict);
+            }
+
+            // 3. Сохранение и обратный парсинг снимка defender-exclusions-*.txt (с пробелами и кириллицей)
+            string backupFile = Path.Combine(sandbox, "backups\\defender-exclusions-20261225-120000.txt");
+            List<DefenderExclusionBackupEntry> origEntries = new List<DefenderExclusionBackupEntry>();
+            origEntries.Add(new DefenderExclusionBackupEntry(SecurityRemediationKind.RemoveDefenderExclusionPath, @"C:\Users\Тест Пользователь\Мои проекты\App Data"));
+            origEntries.Add(new DefenderExclusionBackupEntry(SecurityRemediationKind.RemoveDefenderExclusionProcess, "my custom tool.exe"));
+            origEntries.Add(new DefenderExclusionBackupEntry(SecurityRemediationKind.RemoveDefenderExclusionExtension, ".tmp"));
+
+            SecurityTriage.SaveDefenderExclusionsBackup(backupFile, origEntries);
+            if (!File.Exists(backupFile))
+            {
+                throw new Exception("Файл снимка исключений Defender не был создан!");
+            }
+
+            List<DefenderExclusionBackupEntry> parsedEntries = SecurityTriage.ParseDefenderExclusionsBackup(backupFile);
+            if (parsedEntries.Count != 3)
+            {
+                throw new Exception("Неверное число записей после парсинга снимка Defender: " + parsedEntries.Count);
+            }
+            for (int i = 0; i < origEntries.Count; i++)
+            {
+                if (parsedEntries[i].Kind != origEntries[i].Kind ||
+                    !string.Equals(parsedEntries[i].Value, origEntries[i].Value, StringComparison.Ordinal))
+                {
+                    throw new Exception(string.Format("Расхождение в записи #{0}: ожидалось [{1}] '{2}', получено [{3}] '{4}'",
+                        i, origEntries[i].Kind, origEntries[i].Value, parsedEntries[i].Kind, parsedEntries[i].Value));
+                }
+            }
+
+            // 4. Проверка BuildDefenderAddCommand (строго через $env:DT_EXCL_VALUE, без сырой строки)
+            string addPath = SecurityTriage.BuildDefenderAddCommand(SecurityRemediationKind.RemoveDefenderExclusionPath);
+            string addProc = SecurityTriage.BuildDefenderAddCommand(SecurityRemediationKind.RemoveDefenderExclusionProcess);
+            string addExt = SecurityTriage.BuildDefenderAddCommand(SecurityRemediationKind.RemoveDefenderExclusionExtension);
+            string addNone = SecurityTriage.BuildDefenderAddCommand(SecurityRemediationKind.None);
+
+            if (addPath.IndexOf("Add-MpPreference -ExclusionPath $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0 ||
+                addProc.IndexOf("Add-MpPreference -ExclusionProcess $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0 ||
+                addExt.IndexOf("Add-MpPreference -ExclusionExtension $env:DT_EXCL_VALUE", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("BuildDefenderAddCommand не использует безопасную переменную $env:DT_EXCL_VALUE!");
+            }
+            if (!string.IsNullOrEmpty(addNone))
+            {
+                throw new Exception("BuildDefenderAddCommand(None) должен возвращать пустую строку!");
+            }
+        }
+
+        private static void TestWritableDataDirectory(string sandbox)
+        {
+            // 1. Доступная для записи папка — должна вернуться она сама, без остаточных .tmp файлов
+            string writableDir = Path.Combine(sandbox, "writable_preferred");
+            string unusedFallback = Path.Combine(sandbox, "unused_fallback\\DiskTriage");
+            Directory.CreateDirectory(writableDir);
+
+            string resolvedWritable = FormatHelper.ResolveWritableDataDirectory(writableDir, unusedFallback);
+            if (!string.Equals(resolvedWritable, writableDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("ResolveWritableDataDirectory вернул неверный путь для доступной папки: " + (resolvedWritable ?? "null"));
+            }
+
+            string[] leftovers = Directory.GetFiles(writableDir, "*.tmp");
+            if (leftovers.Length > 0)
+            {
+                throw new Exception("После проверки записи остались пробные .tmp файлы: " + leftovers[0]);
+            }
+            if (Directory.Exists(unusedFallback))
+            {
+                throw new Exception("Запасная папка не должна создаваться, когда основная доступна для записи.");
+            }
+
+            // 2. Недоступный путь (существующий файл вместо папки) — должен перейти на fallbackDir и создать её
+            string fileBlockingDir = Path.Combine(sandbox, "not_a_directory_marker");
+            File.WriteAllText(fileBlockingDir, "readonly-marker");
+            string fallbackDir = Path.Combine(sandbox, "fallback_appdata\\DiskTriage");
+
+            string resolvedFallback = FormatHelper.ResolveWritableDataDirectory(fileBlockingDir, fallbackDir);
+            if (!string.Equals(resolvedFallback, fallbackDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("ResolveWritableDataDirectory не переключился на запасную папку: " + (resolvedFallback ?? "null"));
+            }
+            if (!Directory.Exists(fallbackDir))
+            {
+                throw new Exception("Запасная папка не была создана автоматически: " + fallbackDir);
+            }
+
+            // 3. Проверка хелперов на базе GetWritableDataDirectory()
+            string dataDir = FormatHelper.GetWritableDataDirectory();
+            if (string.IsNullOrEmpty(dataDir) || !Directory.Exists(dataDir))
+            {
+                throw new Exception("GetWritableDataDirectory() вернул недоступную папку: " + (dataDir ?? "null"));
+            }
+
+            string rulesDir = FormatHelper.GetWritableRulesDirectory();
+            string backupsDir = FormatHelper.GetBackupsDirectory();
+            string logsDir = FormatHelper.GetLogsDirectory();
+            string trustedPath = FormatHelper.GetTrustedStorePath();
+            string settingsPath = FormatHelper.GetSettingsPath();
+
+            if (!rulesDir.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase) ||
+                !backupsDir.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase) ||
+                !logsDir.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase) ||
+                !trustedPath.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase) ||
+                !settingsPath.StartsWith(dataDir, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("Один из хелперов путей не использует GetWritableDataDirectory().");
+            }
+            if (!string.Equals(TrustStore.DefaultPath, trustedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("TrustStore.DefaultPath должен совпадать с FormatHelper.GetTrustedStorePath().");
+            }
+        }
+
+        private static CleanupItem FindCleanupById(List<CleanupItem> items, string id)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (string.Equals(items[i].Id, id, StringComparison.OrdinalIgnoreCase))
+                {
+                    return items[i];
+                }
+            }
+            return null;
+        }
+
+        private static void AssertNoUnsafeProfileChecks(List<CleanupItem> items, CleanupProfile profile)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                CleanupItem ci = items[i];
+                if (ci.Zone != RiskZone.Green || ci.InspectOnly || ci.Source != CleanupSource.BuiltIn)
+                {
+                    if (ci.IsChecked || ci.DefaultChecked)
+                    {
+                        throw new Exception("КРИТИЧНО: профиль " + profile.ToString() + " отметил запрещённый пункт: " + ci.Id + " (Zone=" + ci.Zone + ", InspectOnly=" + ci.InspectOnly + ", Source=" + ci.Source + ")");
+                    }
+                }
+            }
+        }
+
+        private static void TestCleanupProfilesAndSettings(string sandbox)
+        {
+            // 1. Сохранение и загрузка AppSettings (settings.ini) в песочнице
+            string settingsFile = Path.Combine(sandbox, "settings_test\\settings.ini");
+
+            AppSettings defaultLoaded = AppSettings.Load(settingsFile);
+            if (defaultLoaded.CleanupProfile != CleanupProfile.Normal || defaultLoaded.TempMinAgeHours != 24)
+            {
+                throw new Exception("AppSettings.Load для отсутствующего файла должен возвращать Normal и 24ч!");
+            }
+
+            AppSettings toSave = new AppSettings();
+            toSave.CleanupProfile = CleanupProfile.MediaDesign;
+            toSave.TempMinAgeHours = 48;
+            if (!toSave.Save(settingsFile) || !File.Exists(settingsFile))
+            {
+                throw new Exception("AppSettings.Save не создал файл settings.ini!");
+            }
+
+            AppSettings reloaded = AppSettings.Load(settingsFile);
+            if (reloaded.CleanupProfile != CleanupProfile.MediaDesign || reloaded.TempMinAgeHours != 48)
+            {
+                throw new Exception("AppSettings.Load прочитал неверные значения: " + reloaded.CleanupProfile + " / " + reloaded.TempMinAgeHours);
+            }
+
+            // 2. Построение каталога + добавление синтетического Winapp2-пункта (даже если бы он был Green и предварительно отмечен!)
+            string osRoot = FormatHelper.NormalizeDriveRoot(Path.GetPathRoot(Environment.SystemDirectory));
+            List<CleanupItem> items = CleanupCatalog.BuildCatalog(osRoot, false, CleanupProfile.Normal);
+
+            CleanupItem fakeWinapp2 = new CleanupItem();
+            fakeWinapp2.Id = "winapp2_fake_rule";
+            fakeWinapp2.Name = "Synthetic Winapp2 Rule";
+            fakeWinapp2.Source = CleanupSource.Winapp2;
+            fakeWinapp2.Zone = RiskZone.Green;
+            fakeWinapp2.InspectOnly = false;
+            fakeWinapp2.DefaultChecked = true;
+            fakeWinapp2.IsChecked = true;
+            items.Add(fakeWinapp2);
+
+            // Повторно применяем Normal и проверяем
+            CleanupCatalog.ApplyProfile(items, CleanupProfile.Normal);
+            AssertNoUnsafeProfileChecks(items, CleanupProfile.Normal);
+
+            CleanupItem cTemp = FindCleanupById(items, "green_temp");
+            CleanupItem cBrowsers = FindCleanupById(items, "green_browsers");
+            CleanupItem cGpu = FindCleanupById(items, "green_gpu");
+            CleanupItem cGames = FindCleanupById(items, "green_games");
+            CleanupItem cDev = FindCleanupById(items, "green_dev");
+            CleanupItem cAdobe = FindCleanupById(items, "green_adobe");
+            CleanupItem cFigma = FindCleanupById(items, "green_figma");
+            CleanupItem cUnity = FindCleanupById(items, "green_unity_cache");
+            CleanupItem cPsScratch = FindCleanupById(items, "green_ps_scratch");
+            CleanupItem cRecycle = FindCleanupById(items, "green_recycle");
+
+            if (cTemp == null || cBrowsers == null || cGpu == null || cGames == null ||
+                cDev == null || cAdobe == null || cFigma == null || cUnity == null ||
+                cPsScratch == null || cRecycle == null)
+            {
+                throw new Exception("В каталоге очистки отсутствуют ожидаемые встроенные категории!");
+            }
+
+            // Профиль Normal
+            if (!cTemp.IsChecked || !cBrowsers.IsChecked || !cGpu.IsChecked)
+            {
+                throw new Exception("Профиль Normal обязан отмечать green_temp, green_browsers и green_gpu!");
+            }
+            if (cDev.IsChecked || cAdobe.IsChecked || cFigma.IsChecked || cUnity.IsChecked ||
+                cGames.IsChecked || cPsScratch.IsChecked || cRecycle.IsChecked || fakeWinapp2.IsChecked)
+            {
+                throw new Exception("Профиль Normal не должен отмечать dev/adobe/figma/unity/games/ps_scratch/recycle/winapp2!");
+            }
+
+            // Профиль Developer
+            CleanupCatalog.ApplyProfile(items, CleanupProfile.Developer);
+            AssertNoUnsafeProfileChecks(items, CleanupProfile.Developer);
+            if (!cDev.IsChecked || !cTemp.IsChecked)
+            {
+                throw new Exception("Профиль Developer обязан отмечать green_dev и базовые кэши!");
+            }
+            if (cAdobe.IsChecked || cFigma.IsChecked || cUnity.IsChecked || cGames.IsChecked || cPsScratch.IsChecked)
+            {
+                throw new Exception("Профиль Developer не должен отмечать adobe/figma/unity/games/ps_scratch!");
+            }
+
+            // Профиль MediaDesign
+            CleanupCatalog.ApplyProfile(items, CleanupProfile.MediaDesign);
+            AssertNoUnsafeProfileChecks(items, CleanupProfile.MediaDesign);
+            if (!cAdobe.IsChecked || !cFigma.IsChecked || !cUnity.IsChecked || !cTemp.IsChecked)
+            {
+                throw new Exception("Профиль MediaDesign обязан отмечать green_adobe, green_figma, green_unity_cache и базовые кэши!");
+            }
+            if (cDev.IsChecked || cGames.IsChecked || cPsScratch.IsChecked)
+            {
+                throw new Exception("Профиль MediaDesign не должен отмечать green_dev, green_games или green_ps_scratch!");
+            }
+
+            // Профиль Gaming
+            CleanupCatalog.ApplyProfile(items, CleanupProfile.Gaming);
+            AssertNoUnsafeProfileChecks(items, CleanupProfile.Gaming);
+            if (!cGames.IsChecked || !cGpu.IsChecked || !cTemp.IsChecked)
+            {
+                throw new Exception("Профиль Gaming обязан отмечать green_games, green_gpu и базовые кэши!");
+            }
+            if (cDev.IsChecked || cAdobe.IsChecked || cFigma.IsChecked || cUnity.IsChecked || cPsScratch.IsChecked)
+            {
+                throw new Exception("Профиль Gaming не должен отмечать dev/adobe/figma/unity/ps_scratch!");
+            }
+        }
+
+        private static void TestCleanJournalAndRestorePoint(string sandbox)
+        {
+            string testDir = Path.Combine(sandbox, "journal_test_dir");
+            Directory.CreateDirectory(testDir);
+
+            string commaFile = Path.Combine(testDir, "cache, item 1.tmp");
+            string normalFile = Path.Combine(testDir, "normal.tmp");
+            File.WriteAllBytes(commaFile, new byte[1234]);
+            File.WriteAllBytes(normalFile, new byte[567]);
+
+            CleanupItem item = new CleanupItem();
+            item.Id = "test_journal_cat";
+            item.Name = "Тестовая категория, кэш";
+            item.Zone = RiskZone.Green;
+            item.ActionType = CleanupActionType.DeleteDirectoryContents;
+            item.MinAgeHours = 0;
+            CleanupTarget target = new CleanupTarget();
+            target.Path = testDir;
+            target.SearchPattern = "*";
+            target.Recursive = true;
+            item.Targets.Add(target);
+            item.AllowedRoots.Add(testDir);
+
+            // 1. DryRun НЕ должен создавать CSV-журнал
+            string dryJournalPath = Path.Combine(sandbox, "dry_should_not_exist.csv");
+            CleanSummary drySummary = SafeDeleter.Execute(
+                "C:\\",
+                new List<CleanupItem> { item },
+                true,
+                CancellationToken.None,
+                null,
+                null,
+                dryJournalPath);
+
+            if (File.Exists(dryJournalPath))
+            {
+                throw new Exception("DryRun не должен создавать файл CSV-журнала!");
+            }
+            if (!string.IsNullOrEmpty(drySummary.JournalPath) || drySummary.JournalEntryCount != 0)
+            {
+                throw new Exception("DryRun не должен заполнять JournalPath / JournalEntryCount!");
+            }
+            if (!File.Exists(commaFile) || !File.Exists(normalFile))
+            {
+                throw new Exception("DryRun не должен удалять файлы!");
+            }
+
+            // 2. Реальная очистка создаёт потоковый CSV с UTF-8 BOM и корректным RFC-4180 экранированием
+            string realJournalPath = Path.Combine(sandbox, "clean-test-journal.csv");
+            CleanSummary realSummary = SafeDeleter.Execute(
+                "C:\\",
+                new List<CleanupItem> { item },
+                false,
+                CancellationToken.None,
+                null,
+                null,
+                realJournalPath);
+
+            if (!File.Exists(realJournalPath))
+            {
+                throw new Exception("Реальная очистка не создала CSV-журнал!");
+            }
+            if (!string.Equals(realSummary.JournalPath, realJournalPath, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("CleanSummary.JournalPath не совпадает с путём журнала!");
+            }
+            if (realSummary.JournalEntryCount < 2)
+            {
+                throw new Exception("Ожидалось >= 2 записей в CSV-журнале, получено: " + realSummary.JournalEntryCount);
+            }
+
+            byte[] rawBytes = File.ReadAllBytes(realJournalPath);
+            if (rawBytes.Length < 3 || rawBytes[0] != 0xEF || rawBytes[1] != 0xBB || rawBytes[2] != 0xBF)
+            {
+                throw new Exception("CSV-журнал обязан иметь UTF-8 BOM (0xEF 0xBB 0xBF) для Excel!");
+            }
+
+            string csvText = Encoding.UTF8.GetString(rawBytes, 3, rawBytes.Length - 3);
+            string[] lines = csvText.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            if (lines.Length < 3)
+            {
+                throw new Exception("В CSV-журнале ожидались заголовок и минимум 2 строки данных, получено строк: " + lines.Length);
+            }
+            if (lines[0] != "Время,Категория,Путь,Размер (байт),Результат")
+            {
+                throw new Exception("Неверный заголовок CSV-журнала: " + lines[0]);
+            }
+            if (csvText.IndexOf("\"" + commaFile + "\"", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                throw new Exception("Путь с запятой не был экранирован в двойные кавычки по RFC-4180!");
+            }
+            if (csvText.IndexOf("\"Тестовая категория, кэш\"", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("Название категории с запятой не было экранировано в двойные кавычки!");
+            }
+
+            // 3. HtmlReportGenerator выводит блок журнала и количество записей
+            string html = HtmlReportGenerator.BuildHtml(null, realSummary, null);
+            if (html.IndexOf("Журнал удалённых файлов", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("HTML-отчёт не содержит блок «Журнал удалённых файлов»!");
+            }
+            if (html.IndexOf("clean-test-journal.csv", StringComparison.OrdinalIgnoreCase) < 0 ||
+                html.IndexOf(realSummary.JournalEntryCount.ToString() + "</span> записей", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("HTML-отчёт не содержит имя CSV-журнала или число записей!");
+            }
+
+            // 4. Санитаризация команды Checkpoint-Computer (БЕЗ реального запуска Checkpoint-Computer!)
+            string cmd = SystemInspectors.BuildRestorePointCommand("DiskTriage; calc 'test' \"x\" | whoami");
+            if (cmd.IndexOf("Checkpoint-Computer", StringComparison.Ordinal) < 0 ||
+                cmd.IndexOf("MODIFY_SETTINGS", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("BuildRestorePointCommand не содержит Checkpoint-Computer / MODIFY_SETTINGS: " + cmd);
+            }
+            if (cmd.IndexOf(';') >= 0 || cmd.IndexOf('|') >= 0)
+            {
+                throw new Exception("BuildRestorePointCommand не удалил опасные символы ';' или '|': " + cmd);
+            }
+            string emptyCmd = SystemInspectors.BuildRestorePointCommand(";;;''\"\"");
+            if (emptyCmd.IndexOf("-Description 'DiskTriage'", StringComparison.Ordinal) < 0)
+            {
+                throw new Exception("BuildRestorePointCommand при пустом описании должен подставлять 'DiskTriage': " + emptyCmd);
+            }
+        }
+
+        private static void TestAppGameDetectorAndLaunchers(string sandbox)
+        {
+            // 1. Парсинг Steam libraryfolders.vdf (несколько библиотек + экранированные \\)
+            string vdf =
+                "\"libraryfolders\"\r\n" +
+                "{\r\n" +
+                "  \"0\" { \"path\" \"C:\\\\Program Files (x86)\\\\Steam\" }\r\n" +
+                "  \"1\" { \"path\" \"D:\\\\SteamLibrary\" }\r\n" +
+                "  \"2\" { \"path\" \"E:\\\\Games\\\\Steam\" }\r\n" +
+                "}\r\n";
+            List<string> libs = AppGameDetector.ParseSteamLibraryFoldersVdf(vdf);
+            if (libs.Count != 3 ||
+                !string.Equals(libs[0], @"C:\Program Files (x86)\Steam", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(libs[1], @"D:\SteamLibrary", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(libs[2], @"E:\Games\Steam", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("ParseSteamLibraryFoldersVdf неверно разобрал библиотеки: count=" + libs.Count);
+            }
+
+            // 2. Парсинг Steam appmanifest_*.acf
+            string acf =
+                "\"AppState\"\r\n" +
+                "{\r\n" +
+                "  \"appid\" \"1091500\"\r\n" +
+                "  \"name\" \"Cyberpunk 2077\"\r\n" +
+                "  \"installdir\" \"Cyberpunk 2077\"\r\n" +
+                "  \"SizeOnDisk\" \"75161927680\"\r\n" +
+                "}\r\n";
+            string appId;
+            string name;
+            string installDir;
+            long sizeOnDisk;
+            if (!AppGameDetector.ParseSteamAppManifestAcf(acf, out appId, out name, out installDir, out sizeOnDisk) ||
+                appId != "1091500" || name != "Cyberpunk 2077" || installDir != "Cyberpunk 2077" || sizeOnDisk != 75161927680L)
+            {
+                throw new Exception("ParseSteamAppManifestAcf вернул неверные данные.");
+            }
+
+            // 3. Парсинг Epic Manifest JSON (.item)
+            string epicJson =
+                "{\r\n" +
+                "  \"DisplayName\": \"Alan Wake 2\",\r\n" +
+                "  \"InstallLocation\": \"D:\\\\EpicGames\\\\AlanWake2\",\r\n" +
+                "  \"LaunchExecutable\": \"AlanWake2.exe\",\r\n" +
+                "  \"InstallSize\": 89123456789\r\n" +
+                "}\r\n";
+            string epicName;
+            string epicLoc;
+            long epicSize;
+            string epicExe;
+            if (!AppGameDetector.ParseEpicManifestJson(epicJson, out epicName, out epicLoc, out epicSize, out epicExe) ||
+                epicName != "Alan Wake 2" || epicLoc != @"D:\EpicGames\AlanWake2" || epicSize != 89123456789L || epicExe != "AlanWake2.exe")
+            {
+                throw new Exception("ParseEpicManifestJson вернул неверные данные: " + epicName + " / " + epicLoc);
+            }
+
+            // 4. Классификация папок в песочнице
+            string appsRoot = Path.Combine(sandbox, "AppsTest");
+            string unityDir = Path.Combine(appsRoot, "UnityTestGame");
+            Directory.CreateDirectory(Path.Combine(unityDir, "Game_Data"));
+            File.WriteAllText(Path.Combine(unityDir, "UnityPlayer.dll"), "dll");
+            File.WriteAllText(Path.Combine(unityDir, "Game.exe"), "exe");
+            File.WriteAllText(Path.Combine(unityDir, "unins000.exe"), "unins");
+
+            AppKind kind;
+            string mainExe;
+            string localUninst;
+            string reason;
+            if (!AppGameDetector.ClassifyDirectory(unityDir, false, false, out kind, out mainExe, out localUninst, out reason) ||
+                kind != AppKind.Game || string.IsNullOrEmpty(localUninst) ||
+                !localUninst.EndsWith("unins000.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new Exception("Unity-игра не распозналась корректно: kind=" + kind + ", uninst=" + localUninst);
+            }
+
+            string unrealDir = Path.Combine(appsRoot, "UnrealTestGame");
+            Directory.CreateDirectory(Path.Combine(unrealDir, @"Engine\Binaries"));
+            File.WriteAllText(Path.Combine(unrealDir, "UnrealGame.exe"), "exe");
+            if (!AppGameDetector.ClassifyDirectory(unrealDir, false, false, out kind, out mainExe, out localUninst, out reason) ||
+                kind != AppKind.Game || reason != "UnrealEngine")
+            {
+                throw new Exception("Unreal-игра не распозналась корректно: kind=" + kind + ", reason=" + reason);
+            }
+
+            string repackDir = Path.Combine(appsRoot, "RepackGame");
+            Directory.CreateDirectory(repackDir);
+            File.WriteAllText(Path.Combine(repackDir, "unins000.exe"), "unins");
+            File.WriteAllText(Path.Combine(repackDir, "PlayGame.exe"), "exe");
+            if (!AppGameDetector.ClassifyDirectory(repackDir, true, false, out kind, out mainExe, out localUninst, out reason) ||
+                kind != AppKind.Game || string.IsNullOrEmpty(localUninst))
+            {
+                throw new Exception("Репак внутри Games\\ не распознался как Game с LocalUninstallerPath.");
+            }
+
+            string portableDir = Path.Combine(appsRoot, "PortableTool");
+            Directory.CreateDirectory(portableDir);
+            File.WriteAllText(Path.Combine(portableDir, "tool.exe"), "exe");
+            File.WriteAllText(Path.Combine(portableDir, "lib.dll"), "dll");
+            if (!AppGameDetector.ClassifyDirectory(portableDir, false, false, out kind, out mainExe, out localUninst, out reason) ||
+                kind != AppKind.Portable)
+            {
+                throw new Exception("Портативная программа не распозналась как Portable: kind=" + kind);
+            }
+
+            string moviesDir = Path.Combine(appsRoot, "MoviesOnly");
+            Directory.CreateDirectory(moviesDir);
+            File.WriteAllText(Path.Combine(moviesDir, "movie.mkv"), "mkv");
+            if (AppGameDetector.ClassifyDirectory(moviesDir, true, false, out kind, out mainExe, out localUninst, out reason))
+            {
+                throw new Exception("Папка с фильмами без .exe НЕ должна распознаваться как приложение!");
+            }
+
+            string installerOnlyDir = Path.Combine(appsRoot, "InstallerOnly");
+            Directory.CreateDirectory(installerOnlyDir);
+            File.WriteAllText(Path.Combine(installerOnlyDir, "setup.exe"), "setup");
+            if (AppGameDetector.ClassifyDirectory(installerOnlyDir, true, false, out kind, out mainExe, out localUninst, out reason))
+            {
+                throw new Exception("Одиночный setup.exe НЕ должен распознаваться как установленная игра/программа!");
+            }
+
+            // 5. Дедупликация по каноническому пути
+            DetectedAppEntry eReg = new DetectedAppEntry();
+            eReg.Name = "UnityTestGame";
+            eReg.Kind = AppKind.Program;
+            eReg.Source = AppDetectionSource.Registry;
+            eReg.LauncherName = "Реестр";
+            eReg.InstallPath = unityDir + "\\";
+            eReg.Version = "1.2.3";
+            eReg.Publisher = "Test Studio";
+
+            DetectedAppEntry eSteam = new DetectedAppEntry();
+            eSteam.Name = "UnityTestGame Steam";
+            eSteam.Kind = AppKind.Game;
+            eSteam.Source = AppDetectionSource.Launcher;
+            eSteam.LauncherName = "Steam";
+            eSteam.InstallPath = unityDir.ToLowerInvariant();
+            eSteam.LocalUninstallerPath = Path.Combine(unityDir, "unins000.exe");
+            eSteam.SizeBytes = 1024L * 1024L * 500L;
+
+            List<DetectedAppEntry> deduped = AppGameDetector.DeduplicateAndMerge(new List<DetectedAppEntry> { eReg, eSteam });
+            if (deduped.Count != 1)
+            {
+                throw new Exception("DeduplicateAndMerge должен объединить 2 записи с одинаковым путём, получено: " + deduped.Count);
+            }
+            if (deduped[0].Kind != AppKind.Game || deduped[0].LauncherName != "Steam" ||
+                deduped[0].Version != "1.2.3" || string.IsNullOrEmpty(deduped[0].LocalUninstallerPath))
+            {
+                throw new Exception("DeduplicateAndMerge неверно слил метаданные (Kind/Launcher/Version/LocalUninstaller).");
+            }
+        }
+
+        private static void TestAppGameSafetyAndRemoval(string sandbox)
+        {
+            // 1. Все критичные системные, пользовательские, облачные и контейнерные пути ДОЛЖНЫ блокироваться
+            string[] mustBlock = new string[]
+            {
+                @"C:\",
+                @"C:\Windows",
+                @"C:\Program Files",
+                @"C:\Program Files\MyApp",
+                @"C:\Program Files (x86)\MyApp",
+                @"C:\ProgramData\MyApp",
+                @"C:\Users",
+                @"C:\Users\study",
+                @"C:\Users\study\Desktop\MyApp",
+                @"C:\Users\study\Documents\MyApp",
+                @"C:\Users\study\Downloads\MyApp",
+                @"C:\Users\study\AppData\Local\Programs\MyApp",
+                @"D:\Games",
+                @"D:\Игры",
+                @"D:\Portable",
+                @"D:\Soft",
+                @"D:\SteamLibrary\steamapps\common",
+                @"\\server\share\game",
+                @"D:\Games\..\Windows"
+            };
+
+            for (int i = 0; i < mustBlock.Length; i++)
+            {
+                string reason;
+                if (AppGameDetector.CanSafeRemoveFolder(mustBlock[i], out reason))
+                {
+                    throw new Exception("КРИТИЧНО: CanSafeRemoveFolder НЕ заблокировал опасный путь: " + mustBlock[i]);
+                }
+            }
+
+            // 2. Тестовая папка игры в песочнице (включая .ttf и .pdf внутри игры + junction-ловушку)
+            string gamesContainer = Path.Combine(sandbox, "Games");
+            string gameDir = Path.Combine(gamesContainer, "TestUnityGame");
+            Directory.CreateDirectory(gameDir);
+            File.WriteAllText(Path.Combine(gameDir, "UnityPlayer.dll"), "unity");
+            File.WriteAllText(Path.Combine(gameDir, "Game.exe"), "game-binary-payload");
+            File.WriteAllText(Path.Combine(gameDir, "ui_font.ttf"), "embedded-game-font");
+            File.WriteAllText(Path.Combine(gameDir, "manual.pdf"), "game-manual");
+
+            string outsideTarget = Path.Combine(sandbox, "OutsideKeepAlive");
+            Directory.CreateDirectory(outsideTarget);
+            string outsideFile = Path.Combine(outsideTarget, "do_not_touch.txt");
+            File.WriteAllText(outsideFile, "MUST_SURVIVE");
+
+            string innerJunction = Path.Combine(gameDir, "evil_link");
+            string cmdOut;
+            SystemInspectors.RunProcessCapture("cmd.exe", "/c mklink /J \"" + innerJunction + "\" \"" + outsideTarget + "\"", 5000, out cmdOut);
+
+            try
+            {
+                string blockReason;
+                // Контейнер Games внутри песочницы тоже должен блокироваться
+                if (AppGameDetector.CanSafeRemoveFolderInternal(gamesContainer, true, out blockReason))
+                {
+                    throw new Exception("CanSafeRemoveFolderInternal должен блокировать контейнерную папку Games!");
+                }
+                // Сама junction-ссылка должна блокироваться
+                if (NativeWin32.ExistsSafe(innerJunction) && AppGameDetector.CanSafeRemoveFolderInternal(innerJunction, true, out blockReason))
+                {
+                    throw new Exception("CanSafeRemoveFolderInternal должен блокировать junction-ссылку!");
+                }
+                // Конкретная дочерняя папка игры в песочнице должна быть разрешена при allowTempSandbox=true
+                if (!AppGameDetector.CanSafeRemoveFolderInternal(gameDir, true, out blockReason))
+                {
+                    throw new Exception("CanSafeRemoveFolderInternal отклонил валидную дочернюю папку игры: " + blockReason);
+                }
+
+                // 3. Безопасное удаление (sendToRecycleBin = false) с CSV-журналом
+                DetectedAppEntry entry = new DetectedAppEntry();
+                entry.Name = "TestUnityGame";
+                entry.Kind = AppKind.Game;
+                entry.InstallPath = gameDir;
+
+                string journalCsv = Path.Combine(sandbox, "app-remove-journal.csv");
+                AppRemoveResult remRes;
+                using (CleanJournalWriter jw = new CleanJournalWriter(journalCsv))
+                {
+                    remRes = AppGameDetector.SafeRemoveAppFolder(entry, false, false, true, CancellationToken.None, jw);
+                }
+
+                // Все обычные файлы игры (включая .ttf и .pdf!) должны быть удалены
+                if (File.Exists(Path.Combine(gameDir, "Game.exe")) ||
+                    File.Exists(Path.Combine(gameDir, "ui_font.ttf")) ||
+                    File.Exists(Path.Combine(gameDir, "manual.pdf")))
+                {
+                    throw new Exception("SafeRemoveAppFolder не удалил внутренние файлы игры (.exe/.ttf/.pdf)!");
+                }
+                if (remRes.DeletedFiles < 4)
+                {
+                    throw new Exception("Ожидалось удаление >= 4 файлов игры, удалено: " + remRes.DeletedFiles);
+                }
+                // Внешняя цель junction ОБЯЗАНА выжить!
+                if (!File.Exists(outsideFile))
+                {
+                    throw new Exception("КРИТИЧНО: SafeRemoveAppFolder зашёл внутрь junction и удалил внешний файл!");
+                }
+                // Запись в CSV-журнале обязана присутствовать
+                if (!File.Exists(journalCsv))
+                {
+                    throw new Exception("CSV-журнал удаления игры не был создан!");
+                }
+                string csv = File.ReadAllText(journalCsv, Encoding.UTF8);
+                if (csv.IndexOf("Игры и программы", StringComparison.Ordinal) < 0 ||
+                    csv.IndexOf("TestUnityGame", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    throw new Exception("CSV-журнал не содержит запись об удалении TestUnityGame!");
+                }
+            }
+            finally
+            {
+                if (NativeWin32.ExistsSafe(innerJunction))
+                {
+                    try { SystemInspectors.RunProcessCapture("cmd.exe", "/c rmdir \"" + innerJunction + "\"", 5000, out cmdOut); } catch { }
+                }
+            }
+        }
+
+        private static void CleanupSandboxSafe(string sandbox, string junctionPath)
+        {
+            if (!string.IsNullOrEmpty(junctionPath) && NativeWin32.ExistsSafe(junctionPath))
+            {
+                try
+                {
+                    string tmp;
+                    SystemInspectors.RunProcessCapture("cmd.exe", "/c rmdir \"" + junctionPath + "\"", 5000, out tmp);
+                }
+                catch
+                {
+                }
+            }
+
+            if (Directory.Exists(sandbox))
+            {
+                try
+                {
+                    Directory.Delete(sandbox, true);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+}

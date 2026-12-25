@@ -1,0 +1,32 @@
+# Собранные бинарники и временные файлы
+dist/*.exe
+dist/*.pdb
+*.tmp
+*.bak
+
+# Обновляемые базы и пользовательские данные
+dist/rules/Winapp2.ini
+rules/Winapp2.ini
+Report_*.html
+dist/Report_*.html
+logs/
+dist/logs/
+backups/
+dist/backups/
+trusted.ini
+dist/trusted.ini
+settings.ini
+dist/settings.ini
+
+# Опциональные скачанные утилиты
+dist/tools/*.exe
+dist/tools/*.zip
+
+# Локальные служебные файлы
+AGENTS.md
+
+# IDE / ОС
+.vs/
+*.user
+Thumbs.db
+desktop.ini
