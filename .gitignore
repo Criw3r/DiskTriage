@@ -13,6 +13,8 @@ logs/
 dist/logs/
 backups/
 dist/backups/
+quarantine/
+dist/quarantine/
 trusted.ini
 dist/trusted.ini
 settings.ini

@@ -10,6 +10,7 @@ namespace DiskTriage
     public static class SafeDeleter
     {
         private const int MaxDeleteDepth = 128;
+        private const int MaxLockedFilePaths = 200;
 
         private static readonly HashSet<string> BlockedSecretNames = new HashSet<string>(new string[]
         {
@@ -1176,6 +1177,13 @@ namespace DiskTriage
                     summary.TotalSkippedRecent += res.SkippedRecent;
                     summary.TotalBlockedRedZone += res.BlockedRedZone;
                     summary.TotalSkippedReparse += res.SkippedReparse;
+                    if (res.LockedFilePaths != null && res.LockedFilePaths.Count > 0)
+                    {
+                        for (int lp = 0; lp < res.LockedFilePaths.Count; lp++)
+                        {
+                            AddLockedFilePath(summary.LockedFilePaths, res.LockedFilePaths[lp]);
+                        }
+                    }
 
                     if (tracker != null)
                     {
@@ -1281,6 +1289,14 @@ namespace DiskTriage
 
                 case CleanupActionType.HibernationOff:
                     ExecutePowerCfg(false, dryRun, item, ct, res, journal);
+                    return res;
+
+                case CleanupActionType.DriverStoreClean:
+                    ExecuteDriverStoreCleanup(dryRun, ct, res, journal);
+                    return res;
+
+                case CleanupActionType.CompactOsEnable:
+                    ExecuteCompactOsEnable(dryRun, ct, res, journal);
                     return res;
 
                 default:
@@ -1464,6 +1480,7 @@ namespace DiskTriage
                     else
                     {
                         res.SkippedLocked++;
+                        AddLockedFilePath(res.LockedFilePaths, exactPath);
                         if (journal != null) journal.WriteEntry(categoryName, exactPath, e.SizeBytes, "Пропущено (занято)");
                     }
                 }
@@ -1574,6 +1591,7 @@ namespace DiskTriage
                         else
                         {
                             res.SkippedLocked++;
+                            AddLockedFilePath(res.LockedFilePaths, fp);
                             if (journal != null) journal.WriteEntry(categoryName, fp, e.SizeBytes, "Пропущено (занято)");
                         }
                     }
@@ -1690,6 +1708,7 @@ namespace DiskTriage
                         else
                         {
                             res.SkippedLocked++;
+                            AddLockedFilePath(res.LockedFilePaths, childPath);
                             allChildrenRemoved = false;
                             if (journal != null) journal.WriteEntry(categoryName, childPath, e.SizeBytes, "Пропущено (занято)");
                         }
@@ -2018,6 +2037,129 @@ namespace DiskTriage
             if (journal != null)
             {
                 journal.WriteEntry(res.ItemName, "powercfg " + args, Math.Max(0, delta), res.Success ? "Выполнено" : res.Message);
+            }
+        }
+
+        private static void AddLockedFilePath(List<string> list, string path)
+        {
+            if (list == null || string.IsNullOrEmpty(path) || list.Count >= MaxLockedFilePaths)
+            {
+                return;
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], path, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+            list.Add(path);
+        }
+
+        private static void ExecuteDriverStoreCleanup(bool dryRun, CancellationToken ct, CleanItemResult res, CleanJournalWriter journal)
+        {
+            string drvErr;
+            List<DriverPackageEntry> all = DriverStoreCleaner.EnumerateDrivers(ct, out drvErr);
+            if (!string.IsNullOrEmpty(drvErr))
+            {
+                res.Success = false;
+                res.Message = drvErr;
+                return;
+            }
+
+            List<DriverPackageEntry> toDelete = new List<DriverPackageEntry>();
+            long estBytes = 0;
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i].CanSafelyDelete)
+                {
+                    toDelete.Add(all[i]);
+                    estBytes += all[i].EstimatedBytes;
+                }
+            }
+
+            if (toDelete.Count == 0)
+            {
+                res.Message = "Устаревшие неактивные дубликаты драйверов не найдены.";
+                return;
+            }
+
+            if (dryRun)
+            {
+                res.FreedBytes = estBytes;
+                res.DeletedFiles = toDelete.Count;
+                res.Message = string.Format("Будет удалено {0} устаревших пакетов драйверов (~{1}) через pnputil (без /force)", toDelete.Count, FormatHelper.FormatBytes(estBytes));
+                return;
+            }
+
+            if (!FormatHelper.IsAdministrator())
+            {
+                res.Success = false;
+                res.Message = "Требуются права Администратора для очистки DriverStore.";
+                return;
+            }
+
+            long deletedCount = 0;
+            long skippedCount = 0;
+            long freedBytes = 0;
+            for (int i = 0; i < toDelete.Count; i++)
+            {
+                if (ct.IsCancellationRequested) break;
+                DriverPackageEntry pkg = toDelete[i];
+                string msg;
+                if (DriverStoreCleaner.DeleteDriverPackageSafe(pkg.PublishedName, ct, out msg))
+                {
+                    deletedCount++;
+                    freedBytes += pkg.EstimatedBytes;
+                    if (journal != null) journal.WriteEntry(res.ItemName, pkg.PublishedName + " (" + pkg.OriginalName + ")", pkg.EstimatedBytes, "Удалено");
+                }
+                else
+                {
+                    skippedCount++;
+                    if (journal != null) journal.WriteEntry(res.ItemName, pkg.PublishedName + " (" + pkg.OriginalName + ")", 0, msg);
+                }
+            }
+
+            res.DeletedFiles = deletedCount;
+            res.SkippedLocked = skippedCount;
+            res.FreedBytes = freedBytes;
+            res.Success = deletedCount > 0 || skippedCount == 0;
+            res.Message = string.Format("Удалено пакетов драйверов: {0} (~{1}){2}",
+                deletedCount,
+                FormatHelper.FormatBytes(freedBytes),
+                skippedCount > 0 ? string.Format(", пропущено занятых: {0}", skippedCount) : "");
+        }
+
+        private static void ExecuteCompactOsEnable(bool dryRun, CancellationToken ct, CleanItemResult res, CleanJournalWriter journal)
+        {
+            if (dryRun)
+            {
+                res.Message = "В боевом режиме выполнит: compact.exe /CompactOS:always (обратимо через /CompactOS:never)";
+                return;
+            }
+
+            if (!FormatHelper.IsAdministrator())
+            {
+                res.Success = false;
+                res.Message = "Требуются права Администратора для включения CompactOS.";
+                return;
+            }
+
+            string osRoot = FormatHelper.NormalizeDriveRoot(Path.GetPathRoot(Environment.SystemDirectory));
+            DriveUsageInfo before = NativeWin32.GetDriveUsage(osRoot);
+            string msg;
+            bool ok = DriverStoreCleaner.EnableCompactOs(ct, out msg);
+            DriveUsageInfo after = NativeWin32.GetDriveUsage(osRoot);
+            long delta = after.FreeBytes > before.FreeBytes ? (after.FreeBytes - before.FreeBytes) : 0;
+
+            res.Success = ok;
+            res.FreedBytes = delta;
+            res.Message = ok
+                ? string.Format("{0} Освобождено по факту: {1}", msg, FormatHelper.FormatBytes(delta))
+                : msg;
+            if (journal != null)
+            {
+                journal.WriteEntry(res.ItemName, "compact /CompactOS:always", delta, res.Success ? "Выполнено" : res.Message);
             }
         }
 

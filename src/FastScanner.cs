@@ -13,6 +13,8 @@ namespace DiskTriage
     {
         public const long LargeFileThresholdBytes = 500L * 1024L * 1024L; // 500 МБ
         private const long DeepFolderMinBytes = 1L * 1024L * 1024L * 1024L; // 1 ГБ
+        private const long DevArtifactMinBytes = 100L * 1024L * 1024L; // 100 МБ
+        private const int DevArtifactMinStaleDays = 30;
         private const int MaxScanDepth = 128;
         private const int MaxTopFolderDepth = 8;
         private const int MaxCategoryTopFiles = 20;
@@ -72,6 +74,8 @@ namespace DiskTriage
 
             ConcurrentDictionary<string, FolderAgg> folderTotals = new ConcurrentDictionary<string, FolderAgg>(StringComparer.OrdinalIgnoreCase);
             ConcurrentBag<LargeFileEntry> largeFiles = new ConcurrentBag<LargeFileEntry>();
+            ConcurrentBag<DevArtifactEntry> devArtifacts = new ConcurrentBag<DevArtifactEntry>();
+            DateTime devStaleCutoffUtc = DateTime.UtcNow.AddDays(-DevArtifactMinStaleDays);
             ScanCounters counters = new ScanCounters();
 
             long rootDirectFileBytes = 0;
@@ -178,7 +182,7 @@ namespace DiskTriage
                     {
                         return;
                     }
-                    FolderAgg sub = ScanSubtree(wi.ChildDir, 2, deepRecordThreshold, folderTotals, largeFiles, counters, cancellationToken);
+                    FolderAgg sub = ScanSubtree(wi.ChildDir, 2, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, counters, cancellationToken);
                     if (sub.SizeBytes > 0)
                     {
                         Interlocked.Add(ref wi.ParentAgg.SizeBytes, sub.SizeBytes);
@@ -239,7 +243,7 @@ namespace DiskTriage
             }
 
             long winOldBytes = 0;
-            string[] winOldNames = new string[] { "Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS" };
+            string[] winOldNames = new string[] { "Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS", "$GetCurrent", "$SysReset" };
             for (int i = 0; i < winOldNames.Length; i++)
             {
                 FolderAgg woAgg;
@@ -249,6 +253,17 @@ namespace DiskTriage
                 }
             }
             result.SystemInfo.WindowsOldBytes = winOldBytes;
+
+            List<DevArtifactEntry> sortedArtifacts = devArtifacts.ToList();
+            sortedArtifacts.Sort(delegate(DevArtifactEntry a, DevArtifactEntry b)
+            {
+                return b.SizeBytes.CompareTo(a.SizeBytes);
+            });
+            if (sortedArtifacts.Count > 50)
+            {
+                sortedArtifacts.RemoveRange(50, sortedArtifacts.Count - 50);
+            }
+            result.AbandonedDevArtifacts = sortedArtifacts;
 
             // Топ-20 установленных программ из реестра Uninstall
             if (!cancellationToken.IsCancellationRequested)
@@ -262,7 +277,7 @@ namespace DiskTriage
             {
                 ReportProgress(progressCallback, "Подсчёт категорий очистки (Зелёная, Жёлтая и Обзор)...", 82);
                 result.CleanupItems = CleanupCatalog.BuildCatalog(root);
-                EstimateCleanupItems(result.CleanupItems, result.SystemInfo, result.TopLargeFiles, cancellationToken, delegate(string msg)
+                EstimateCleanupItems(result.CleanupItems, result.SystemInfo, result.TopLargeFiles, result.AbandonedDevArtifacts, cancellationToken, delegate(string msg)
                 {
                     ReportProgress(progressCallback, msg, 90);
                 });
@@ -279,8 +294,10 @@ namespace DiskTriage
             string dirPath,
             int depth,
             long deepRecordThreshold,
+            DateTime devStaleCutoffUtc,
             ConcurrentDictionary<string, FolderAgg> folderTotals,
             ConcurrentBag<LargeFileEntry> largeFiles,
+            ConcurrentBag<DevArtifactEntry> devArtifacts,
             ScanCounters counters,
             CancellationToken ct)
         {
@@ -322,7 +339,7 @@ namespace DiskTriage
                 if (entry.IsDirectory)
                 {
                     string subPath = dirPath + "\\" + entry.Name;
-                    FolderAgg sub = ScanSubtree(subPath, depth + 1, deepRecordThreshold, folderTotals, largeFiles, counters, ct);
+                    FolderAgg sub = ScanSubtree(subPath, depth + 1, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, counters, ct);
                     agg.SizeBytes += sub.SizeBytes;
                     agg.FileCount += sub.FileCount;
                 }
@@ -347,7 +364,88 @@ namespace DiskTriage
                 folderTotals[dirPath] = agg;
             }
 
+            // Бесплатный сбор заброшенных dev-артефактов (node_modules / .venv / venv / target >= 100 МБ и старше 30 дн)
+            if (agg.SizeBytes >= DevArtifactMinBytes && depth >= 2 && depth <= 10)
+            {
+                TryRecordAbandonedDevArtifact(dirPath, agg.SizeBytes, devStaleCutoffUtc, devArtifacts);
+            }
+
             return agg;
+        }
+
+        private static void TryRecordAbandonedDevArtifact(
+            string dirPath,
+            long sizeBytes,
+            DateTime staleCutoffUtc,
+            ConcurrentBag<DevArtifactEntry> devArtifacts)
+        {
+            string name;
+            string parent;
+            try
+            {
+                name = Path.GetFileName(dirPath);
+                parent = Path.GetDirectoryName(dirPath);
+            }
+            catch
+            {
+                return;
+            }
+            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(parent)) return;
+
+            string kind = null;
+            string markerPath = null;
+
+            if (string.Equals(name, "node_modules", StringComparison.OrdinalIgnoreCase))
+            {
+                // Не записываем вложенные node_modules внутри другого node_modules
+                if (parent.IndexOf("\\node_modules", StringComparison.OrdinalIgnoreCase) >= 0) return;
+                string pkg = Path.Combine(parent, "package.json");
+                if (NativeWin32.ExistsSafe(pkg))
+                {
+                    kind = "node_modules";
+                    markerPath = pkg;
+                }
+            }
+            else if (string.Equals(name, ".venv", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(name, "venv", StringComparison.OrdinalIgnoreCase))
+            {
+                string cfg = Path.Combine(dirPath, "pyvenv.cfg");
+                if (NativeWin32.ExistsSafe(cfg))
+                {
+                    kind = "Python venv";
+                    markerPath = cfg;
+                }
+            }
+            else if (string.Equals(name, "target", StringComparison.OrdinalIgnoreCase))
+            {
+                string cargo = Path.Combine(parent, "Cargo.toml");
+                if (NativeWin32.ExistsSafe(cargo))
+                {
+                    kind = "Rust target";
+                    markerPath = cargo;
+                }
+            }
+
+            if (string.IsNullOrEmpty(kind) || string.IsNullOrEmpty(markerPath)) return;
+
+            try
+            {
+                DateTime markerMtime = File.GetLastWriteTimeUtc(markerPath);
+                DateTime dirMtime = Directory.GetLastWriteTimeUtc(dirPath);
+                DateTime newest = markerMtime > dirMtime ? markerMtime : dirMtime;
+                if (newest > staleCutoffUtc) return;
+
+                DevArtifactEntry entry = new DevArtifactEntry();
+                entry.Kind = kind;
+                entry.FullPath = dirPath;
+                entry.ProjectRoot = parent;
+                entry.SizeBytes = sizeBytes;
+                entry.LastModifiedUtc = newest;
+                devArtifacts.Add(entry);
+            }
+            catch
+            {
+            }
         }
 
         private static List<FolderEntry> BuildTopFoldersWithoutMatryoshka(
@@ -434,6 +532,17 @@ namespace DiskTriage
             CancellationToken ct,
             Action<string> progressCallback)
         {
+            EstimateCleanupItems(items, sysInfo, largeFiles, null, ct, progressCallback);
+        }
+
+        public static void EstimateCleanupItems(
+            List<CleanupItem> items,
+            SystemSpaceInfo sysInfo,
+            List<LargeFileEntry> largeFiles,
+            List<DevArtifactEntry> devArtifacts,
+            CancellationToken ct,
+            Action<string> progressCallback)
+        {
             if (items == null)
             {
                 return;
@@ -450,7 +559,7 @@ namespace DiskTriage
                 {
                     progressCallback("Оценка: " + item.Name);
                 }
-                EstimateSingleItem(item, sysInfo, largeFiles, ct);
+                EstimateSingleItem(item, sysInfo, largeFiles, devArtifacts, ct);
             }
         }
 
@@ -458,6 +567,16 @@ namespace DiskTriage
             CleanupItem item,
             SystemSpaceInfo sysInfo,
             List<LargeFileEntry> largeFiles,
+            CancellationToken ct)
+        {
+            EstimateSingleItem(item, sysInfo, largeFiles, null, ct);
+        }
+
+        public static void EstimateSingleItem(
+            CleanupItem item,
+            SystemSpaceInfo sysInfo,
+            List<LargeFileEntry> largeFiles,
+            List<DevArtifactEntry> devArtifacts,
             CancellationToken ct)
         {
             item.EstimatedBytes = 0;
@@ -530,6 +649,105 @@ namespace DiskTriage
                 return;
             }
 
+            if (item.ActionType == CleanupActionType.DriverStoreClean)
+            {
+                string drvErr;
+                List<DriverPackageEntry> allDrivers = DriverStoreCleaner.EnumerateDrivers(ct, out drvErr);
+                long totalBytes = 0;
+                long oldCount = 0;
+                for (int d = 0; d < allDrivers.Count; d++)
+                {
+                    DriverPackageEntry pkg = allDrivers[d];
+                    if (!pkg.CanSafelyDelete) continue;
+                    oldCount++;
+                    totalBytes += pkg.EstimatedBytes;
+
+                    TargetSummary ts = new TargetSummary();
+                    ts.Path = string.Format("{0} ({1}, v{2}, {3})", pkg.PublishedName, pkg.OriginalName, pkg.Version, pkg.ProviderName);
+                    ts.SizeBytes = pkg.EstimatedBytes;
+                    ts.FileCount = 1;
+                    item.TargetSummaries.Add(ts);
+                    item.FoundEntries.Add(string.Format("{0} ({1})", ts.Path, FormatHelper.FormatBytes(pkg.EstimatedBytes)));
+                }
+                item.TargetSummaries.Sort(delegate(TargetSummary a, TargetSummary b)
+                {
+                    return b.SizeBytes.CompareTo(a.SizeBytes);
+                });
+                item.EstimatedBytes = totalBytes;
+                item.EstimatedFiles = oldCount;
+                if (!string.IsNullOrEmpty(drvErr))
+                {
+                    item.StatusText = drvErr;
+                }
+                else if (oldCount > 0)
+                {
+                    item.StatusText = string.Format("{0} ({1} старых пакетов)", FormatHelper.FormatBytes(totalBytes), oldCount);
+                }
+                else
+                {
+                    item.StatusText = "Устаревшие дубликаты драйверов не найдены";
+                }
+                return;
+            }
+
+            if (item.ActionType == CleanupActionType.CompactOsEnable)
+            {
+                string status = (sysInfo != null && !string.IsNullOrEmpty(sysInfo.CompactOsStatus)) ? sysInfo.CompactOsStatus : "";
+                CompactOsState state = CompactOsState.Unknown;
+                if (string.IsNullOrEmpty(status))
+                {
+                    state = DriverStoreCleaner.QueryCompactOsStatus(ct, out status);
+                }
+                else if (status.IndexOf("Включено", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.Compact;
+                }
+                else if (status.IndexOf("не рекомендует", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.NotBeneficial;
+                }
+                else if (status.IndexOf("Не сжата", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.NotCompact;
+                }
+
+                item.EstimatedBytes = (state == CompactOsState.NotCompact) ? (2500L * 1024L * 1024L) : 0;
+                item.EstimatedFiles = (state == CompactOsState.NotCompact) ? 1 : 0;
+                item.StatusText = string.IsNullOrEmpty(status) ? "Статус CompactOS неизвестен" : status;
+                return;
+            }
+
+            if (string.Equals(item.Id, "inspect_dev_artifacts", StringComparison.OrdinalIgnoreCase))
+            {
+                if (devArtifacts != null && devArtifacts.Count > 0)
+                {
+                    long totalArt = 0;
+                    for (int a = 0; a < devArtifacts.Count; a++)
+                    {
+                        DevArtifactEntry art = devArtifacts[a];
+                        totalArt += art.SizeBytes;
+                        TargetSummary ts = new TargetSummary();
+                        ts.Path = art.FullPath;
+                        ts.SizeBytes = art.SizeBytes;
+                        ts.FileCount = 1;
+                        item.TargetSummaries.Add(ts);
+                        item.FoundEntries.Add(string.Format("[{0}] {1} ({2})", art.Kind, art.FullPath, FormatHelper.FormatBytes(art.SizeBytes)));
+                        if (string.IsNullOrEmpty(item.PrimaryOpenPath))
+                        {
+                            item.PrimaryOpenPath = art.ProjectRoot;
+                        }
+                    }
+                    item.EstimatedBytes = totalArt;
+                    item.EstimatedFiles = devArtifacts.Count;
+                    item.StatusText = string.Format("{0} ({1} заброшенных папок)", FormatHelper.FormatBytes(totalArt), devArtifacts.Count);
+                }
+                else
+                {
+                    item.StatusText = "Не найдено / 0 Б";
+                }
+                return;
+            }
+
             if (item.ActionType == CleanupActionType.HibernationOff)
             {
                 if (sysInfo != null && sysInfo.HiberfilBytes > 0)
@@ -541,6 +759,105 @@ namespace DiskTriage
                 else
                 {
                     item.StatusText = "hiberfil.sys не найден (гибернация отключена)";
+                }
+                return;
+            }
+
+            if (item.ActionType == CleanupActionType.DriverStoreClean)
+            {
+                string drvErr;
+                List<DriverPackageEntry> allDrivers = DriverStoreCleaner.EnumerateDrivers(ct, out drvErr);
+                long totalBytes = 0;
+                long oldCount = 0;
+                for (int d = 0; d < allDrivers.Count; d++)
+                {
+                    DriverPackageEntry pkg = allDrivers[d];
+                    if (!pkg.CanSafelyDelete) continue;
+                    oldCount++;
+                    totalBytes += pkg.EstimatedBytes;
+
+                    TargetSummary ts = new TargetSummary();
+                    ts.Path = string.Format("{0} ({1}, v{2}, {3})", pkg.PublishedName, pkg.OriginalName, pkg.Version, pkg.ProviderName);
+                    ts.SizeBytes = pkg.EstimatedBytes;
+                    ts.FileCount = 1;
+                    item.TargetSummaries.Add(ts);
+                    item.FoundEntries.Add(string.Format("{0} ({1})", ts.Path, FormatHelper.FormatBytes(pkg.EstimatedBytes)));
+                }
+                item.TargetSummaries.Sort(delegate(TargetSummary a, TargetSummary b)
+                {
+                    return b.SizeBytes.CompareTo(a.SizeBytes);
+                });
+                item.EstimatedBytes = totalBytes;
+                item.EstimatedFiles = oldCount;
+                if (!string.IsNullOrEmpty(drvErr))
+                {
+                    item.StatusText = drvErr;
+                }
+                else if (oldCount > 0)
+                {
+                    item.StatusText = string.Format("{0} ({1} старых пакетов)", FormatHelper.FormatBytes(totalBytes), oldCount);
+                }
+                else
+                {
+                    item.StatusText = "Устаревшие дубликаты драйверов не найдены";
+                }
+                return;
+            }
+
+            if (item.ActionType == CleanupActionType.CompactOsEnable)
+            {
+                string status = (sysInfo != null && !string.IsNullOrEmpty(sysInfo.CompactOsStatus)) ? sysInfo.CompactOsStatus : "";
+                CompactOsState state = CompactOsState.Unknown;
+                if (string.IsNullOrEmpty(status))
+                {
+                    state = DriverStoreCleaner.QueryCompactOsStatus(ct, out status);
+                }
+                else if (status.IndexOf("Включено", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.Compact;
+                }
+                else if (status.IndexOf("не рекомендует", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.NotBeneficial;
+                }
+                else if (status.IndexOf("Не сжата", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    state = CompactOsState.NotCompact;
+                }
+
+                item.EstimatedBytes = (state == CompactOsState.NotCompact) ? (2500L * 1024L * 1024L) : 0;
+                item.EstimatedFiles = (state == CompactOsState.NotCompact) ? 1 : 0;
+                item.StatusText = string.IsNullOrEmpty(status) ? "Статус CompactOS неизвестен" : status;
+                return;
+            }
+
+            if (string.Equals(item.Id, "inspect_dev_artifacts", StringComparison.OrdinalIgnoreCase))
+            {
+                if (devArtifacts != null && devArtifacts.Count > 0)
+                {
+                    long totalArt = 0;
+                    for (int a = 0; a < devArtifacts.Count; a++)
+                    {
+                        DevArtifactEntry art = devArtifacts[a];
+                        totalArt += art.SizeBytes;
+                        TargetSummary ts = new TargetSummary();
+                        ts.Path = art.FullPath;
+                        ts.SizeBytes = art.SizeBytes;
+                        ts.FileCount = 1;
+                        item.TargetSummaries.Add(ts);
+                        item.FoundEntries.Add(string.Format("[{0}] {1} ({2})", art.Kind, art.FullPath, FormatHelper.FormatBytes(art.SizeBytes)));
+                        if (string.IsNullOrEmpty(item.PrimaryOpenPath))
+                        {
+                            item.PrimaryOpenPath = art.ProjectRoot;
+                        }
+                    }
+                    item.EstimatedBytes = totalArt;
+                    item.EstimatedFiles = devArtifacts.Count;
+                    item.StatusText = string.Format("{0} ({1} заброшенных папок)", FormatHelper.FormatBytes(totalArt), devArtifacts.Count);
+                }
+                else
+                {
+                    item.StatusText = "Не найдено / 0 Б";
                 }
                 return;
             }

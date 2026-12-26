@@ -42,6 +42,15 @@ namespace DiskTriage
             if (progress != null) progress("Проверка теневых копий (VSS)...");
             InspectVss(driveLetter, info, ct);
 
+            string osRoot = FormatHelper.NormalizeDriveRoot(Path.GetPathRoot(Environment.SystemDirectory));
+            if (string.Equals(root, osRoot, StringComparison.OrdinalIgnoreCase) && !ct.IsCancellationRequested)
+            {
+                if (progress != null) progress("Проверка статуса сжатия CompactOS...");
+                string compactStatus;
+                DriverStoreCleaner.QueryCompactOsStatus(ct, out compactStatus);
+                info.CompactOsStatus = compactStatus ?? "";
+            }
+
             return info;
         }
 

@@ -32,6 +32,8 @@ namespace DiskTriage
         VssDeleteAll,
         HibernationReduced,
         HibernationOff,
+        DriverStoreClean,
+        CompactOsEnable,
         InspectOnly
     }
 
@@ -241,11 +243,13 @@ namespace DiskTriage
         public long RecycleBinItems { get; set; }
 
         public bool IsAdmin { get; set; }
+        public string CompactOsStatus { get; set; }
         public List<string> Notes { get; set; }
 
         public SystemSpaceInfo()
         {
             VssDetails = "Нет данных";
+            CompactOsStatus = "";
             Notes = new List<string>();
         }
     }
@@ -411,6 +415,8 @@ namespace DiskTriage
         public List<CleanupItem> CleanupItems { get; set; }
         public List<InstalledProgramEntry> InstalledPrograms { get; set; }
         public List<DetectedAppEntry> DetectedApps { get; set; }
+        public List<DevArtifactEntry> AbandonedDevArtifacts { get; set; }
+        public List<LeftoverEntry> Leftovers { get; set; }
 
         public long ScannedBytes { get; set; }
         public long UnaccountedSystemBytes { get; set; }
@@ -432,6 +438,8 @@ namespace DiskTriage
             CleanupItems = new List<CleanupItem>();
             InstalledPrograms = new List<InstalledProgramEntry>();
             DetectedApps = new List<DetectedAppEntry>();
+            AbandonedDevArtifacts = new List<DevArtifactEntry>();
+            Leftovers = new List<LeftoverEntry>();
         }
     }
 
@@ -469,11 +477,13 @@ namespace DiskTriage
         public long BlockedRedZone { get; set; }
         public long SkippedReparse { get; set; }
         public string Message { get; set; }
+        public List<string> LockedFilePaths { get; set; }
 
         public CleanItemResult()
         {
             Source = CleanupSource.BuiltIn;
             Message = "";
+            LockedFilePaths = new List<string>();
         }
     }
 
@@ -499,6 +509,7 @@ namespace DiskTriage
         public DriveUsageInfo DriveBefore { get; set; }
         public DriveUsageInfo DriveAfter { get; set; }
         public List<CleanItemResult> Items { get; set; }
+        public List<string> LockedFilePaths { get; set; }
         public string JournalPath { get; set; }
         public int JournalEntryCount { get; set; }
 
@@ -507,6 +518,7 @@ namespace DiskTriage
             DriveRoot = "C:\\";
             ExecutedAt = DateTime.Now;
             Items = new List<CleanItemResult>();
+            LockedFilePaths = new List<string>();
             JournalPath = "";
         }
     }
@@ -521,7 +533,15 @@ namespace DiskTriage
         RecycleStartupShortcut,
         DisableScheduledTask,
         CommentHostsEntry,
-        TerminateProcess
+        TerminateProcess,
+        RemoveWmiSubscription,
+        RemoveIfeoHijack,
+        RestoreWinlogonValue,
+        ClearAppInitDlls,
+        DisableSuspiciousService,
+        RemoveBrowserForceExtension,
+        DisableSystemProxy,
+        QuarantineFile
     }
 
     public class SecurityFinding
@@ -531,6 +551,7 @@ namespace DiskTriage
         public string Title { get; set; }
         public string Detail { get; set; }
         public string Path { get; set; }
+        public string PayloadFilePath { get; set; }
 
         public SecurityRemediationKind RemediationKind { get; set; }
         public string RemediationTarget { get; set; }
@@ -554,6 +575,7 @@ namespace DiskTriage
             Title = "";
             Detail = "";
             Path = "";
+            PayloadFilePath = "";
             RemediationKind = SecurityRemediationKind.None;
             RemediationTarget = "";
             RemediationSubTarget = "";
@@ -667,6 +689,110 @@ namespace DiskTriage
             HollowsHunterSummary = "Не запускалось";
             Findings = new List<SecurityFinding>();
             Verdict = "Не проверялось";
+        }
+    }
+
+    public class LeftoverEntry
+    {
+        public string FolderName { get; set; }
+        public string FullPath { get; set; }
+        public long SizeBytes { get; set; }
+        public long FileCount { get; set; }
+        public DateTime LastModifiedUtc { get; set; }
+        public string Confidence { get; set; }
+        public bool HasSavesWarning { get; set; }
+        public string Note { get; set; }
+
+        public LeftoverEntry()
+        {
+            FolderName = "";
+            FullPath = "";
+            Confidence = "Medium";
+            Note = "";
+        }
+    }
+
+    public class DriverPackageEntry
+    {
+        public string PublishedName { get; set; }
+        public string OriginalName { get; set; }
+        public string ProviderName { get; set; }
+        public string ClassName { get; set; }
+        public string ClassGuid { get; set; }
+        public string Version { get; set; }
+        public string Date { get; set; }
+        public bool IsActive { get; set; }
+        public long EstimatedBytes { get; set; }
+        public bool CanSafelyDelete { get; set; }
+
+        public DriverPackageEntry()
+        {
+            PublishedName = "";
+            OriginalName = "";
+            ProviderName = "";
+            ClassName = "";
+            ClassGuid = "";
+            Version = "";
+            Date = "";
+        }
+    }
+
+    public class LockingProcessInfo
+    {
+        public int Pid { get; set; }
+        public string ProcessName { get; set; }
+        public string AppName { get; set; }
+        public bool IsCriticalSystem { get; set; }
+        public string ExecutablePath { get; set; }
+        public DateTime StartTimeUtc { get; set; }
+
+        public LockingProcessInfo()
+        {
+            ProcessName = "";
+            AppName = "";
+            ExecutablePath = "";
+        }
+    }
+
+    public class QuarantineEntry
+    {
+        public string Id { get; set; }
+        public string QuarantinePath { get; set; }
+        public string MetaPath { get; set; }
+        public string OriginalPath { get; set; }
+        public string Sha256 { get; set; }
+        public long SizeBytes { get; set; }
+        public DateTime QuarantinedAtUtc { get; set; }
+        public string ThreatCategory { get; set; }
+        public string ThreatTitle { get; set; }
+        public string PersistenceAction { get; set; }
+
+        public QuarantineEntry()
+        {
+            Id = "";
+            QuarantinePath = "";
+            MetaPath = "";
+            OriginalPath = "";
+            Sha256 = "";
+            ThreatCategory = "";
+            ThreatTitle = "";
+            PersistenceAction = "";
+        }
+    }
+
+    public class DevArtifactEntry
+    {
+        public string Kind { get; set; }
+        public string FullPath { get; set; }
+        public string ProjectRoot { get; set; }
+        public long SizeBytes { get; set; }
+        public DateTime LastModifiedUtc { get; set; }
+
+        public DevArtifactEntry()
+        {
+            Kind = "";
+            FullPath = "";
+            ProjectRoot = "";
         }
     }
 
@@ -808,7 +934,7 @@ namespace DiskTriage
                     }
                 }
                 catch { }
-                _cachedAppVersion = "4.0.0";
+                _cachedAppVersion = "5.0.0";
                 return _cachedAppVersion;
             }
         }
@@ -1020,6 +1146,18 @@ namespace DiskTriage
             catch
             {
                 return "backups";
+            }
+        }
+
+        public static string GetQuarantineDirectory()
+        {
+            try
+            {
+                return Path.Combine(GetWritableDataDirectory(), "quarantine");
+            }
+            catch
+            {
+                return "quarantine";
             }
         }
 

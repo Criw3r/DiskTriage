@@ -68,7 +68,7 @@ namespace DiskTriage
 
             _cardSecDefender = new DarkMetricCard("Microsoft Defender");
             _cardSecExclHosts = new DarkMetricCard("Исключения / Hosts");
-            _cardSecStartupTasks = new DarkMetricCard("Автозагрузка / Задачи");
+            _cardSecStartupTasks = new DarkMetricCard("Автозагрузка / Задачи / Службы");
             _cardSecProcScans = new DarkMetricCard("Процессы / Сканеры");
             _cardSecProcScans.Margin = new Padding(0);
 
@@ -84,7 +84,7 @@ namespace DiskTriage
             secRemBar.BackColor = Theme.BgBase;
             secRemBar.Padding = new Padding(0, 6, 0, 6);
 
-            _btnSecSelectAlertWarn = new DarkButton("Выбрать ALERT/WARN", ButtonVariant.Secondary, 188, 28);
+            _btnSecSelectAlertWarn = new DarkButton("Выбрать ALERT/WARN", ButtonVariant.Secondary, 172, 28);
             _btnSecSelectAlertWarn.Dock = DockStyle.Left;
             _btnSecSelectAlertWarn.Enabled = false;
             _btnSecSelectAlertWarn.Click += OnSecSelectAlertWarnClick;
@@ -93,7 +93,7 @@ namespace DiskTriage
             spSr1.Dock = DockStyle.Left;
             spSr1.Width = 6;
 
-            _btnSecUnselectAll = new DarkButton("Снять все", ButtonVariant.Ghost, 92, 28);
+            _btnSecUnselectAll = new DarkButton("Снять все", ButtonVariant.Ghost, 88, 28);
             _btnSecUnselectAll.Dock = DockStyle.Left;
             _btnSecUnselectAll.Enabled = false;
             _btnSecUnselectAll.Click += OnSecUnselectAllClick;
@@ -102,26 +102,46 @@ namespace DiskTriage
             spSr2.Dock = DockStyle.Left;
             spSr2.Width = 6;
 
-            _btnSecOpenPath = new DarkButton("Открыть папку", ButtonVariant.Ghost, 122, 28);
+            _btnSecOpenPath = new DarkButton("Открыть папку", ButtonVariant.Ghost, 116, 28);
             _btnSecOpenPath.Dock = DockStyle.Left;
             _btnSecOpenPath.Enabled = false;
             _btnSecOpenPath.Click += OnSecOpenPathClick;
 
-            _btnSecRemediate = new DarkButton("Исправить выбранное", ButtonVariant.Caution, 196, 28);
+            _btnSecRemediate = new DarkButton("Исправить выбранное", ButtonVariant.Caution, 178, 28);
             _btnSecRemediate.Dock = DockStyle.Right;
             _btnSecRemediate.Enabled = false;
             _btnSecRemediate.Click += OnSecRemediateClick;
+
+            Panel spSr3 = new Panel();
+            spSr3.Dock = DockStyle.Right;
+            spSr3.Width = 6;
+
+            _btnSecQuarantine = new DarkButton("Карантин (0)…", ButtonVariant.Secondary, 136, 28);
+            _btnSecQuarantine.Dock = DockStyle.Right;
+            _btnSecQuarantine.Click += OnSecQuarantineClick;
+
+            Panel spSr4 = new Panel();
+            spSr4.Dock = DockStyle.Right;
+            spSr4.Width = 6;
+
+            _btnSecUnlocker = new DarkButton("Разблокировать…", ButtonVariant.Ghost, 146, 28);
+            _btnSecUnlocker.Dock = DockStyle.Right;
+            _btnSecUnlocker.Click += OnSecUnlockerClick;
 
             _lblSecSelectedCount = new Label();
             _lblSecSelectedCount.Dock = DockStyle.Fill;
             _lblSecSelectedCount.Font = Theme.FontSmall;
             _lblSecSelectedCount.ForeColor = Theme.TextSecondary;
             _lblSecSelectedCount.TextAlign = ContentAlignment.MiddleLeft;
-            _lblSecSelectedCount.Padding = new Padding(12, 0, 12, 0);
+            _lblSecSelectedCount.Padding = new Padding(10, 0, 10, 0);
             _lblSecSelectedCount.AutoEllipsis = true;
-            _lblSecSelectedCount.Text = "Отметьте находки с галочками для безопасного исправления (по умолчанию все сняты).";
+            _lblSecSelectedCount.Text = "Отметьте находки для исправления (по умолчанию все сняты).";
 
             secRemBar.Controls.Add(_lblSecSelectedCount);
+            secRemBar.Controls.Add(_btnSecUnlocker);
+            secRemBar.Controls.Add(spSr4);
+            secRemBar.Controls.Add(_btnSecQuarantine);
+            secRemBar.Controls.Add(spSr3);
             secRemBar.Controls.Add(_btnSecRemediate);
             secRemBar.Controls.Add(_btnSecOpenPath);
             secRemBar.Controls.Add(spSr2);
@@ -683,7 +703,8 @@ namespace DiskTriage
             }
 
             bool createRestorePoint;
-            if (!ShowSecurityRemediationConfirmDialog(selected, out createRestorePoint))
+            bool isolatePayloads;
+            if (!ShowSecurityRemediationConfirmDialog(selected, out createRestorePoint, out isolatePayloads))
             {
                 return;
             }
@@ -718,10 +739,52 @@ namespace DiskTriage
                     return;
                 }
 
-                SecurityRemediationSummary remSummary = SecurityTriage.ApplyRemediations(
-                    selected,
-                    ct,
-                    delegate(string msg, int pct) { SetStatus(msg, pct); });
+                SecurityRemediationSummary remSummary;
+                if (isolatePayloads)
+                {
+                    List<SecurityFinding> standardFixes = new List<SecurityFinding>();
+                    List<SecurityFinding> quarantineFixes = new List<SecurityFinding>();
+                    for (int i = 0; i < selected.Count; i++)
+                    {
+                        SecurityFinding f = selected[i];
+                        bool hasPayload = !string.IsNullOrEmpty(f.PayloadFilePath) && File.Exists(f.PayloadFilePath);
+                        if (hasPayload || f.RemediationKind == SecurityRemediationKind.QuarantineFile)
+                        {
+                            quarantineFixes.Add(f);
+                        }
+                        else
+                        {
+                            standardFixes.Add(f);
+                        }
+                    }
+
+                    remSummary = standardFixes.Count > 0
+                        ? SecurityTriage.ApplyRemediations(standardFixes, ct, delegate(string msg, int pct) { SetStatus(msg, pct); })
+                        : new SecurityRemediationSummary();
+
+                    for (int i = 0; i < quarantineFixes.Count; i++)
+                    {
+                        if (ct.IsCancellationRequested)
+                        {
+                            remSummary.Cancelled = true;
+                            break;
+                        }
+                        SecurityFinding qf = quarantineFixes[i];
+                        SetStatus("Обезвреживание в Карантин: " + qf.Title, 55 + (i * 20 / Math.Max(1, quarantineFixes.Count)));
+                        SecurityRemediationItemResult qRes = QuarantineManager.NeutralizeThreat(qf, ct);
+                        remSummary.TotalAttempted++;
+                        if (qRes.Success) remSummary.Succeeded++;
+                        else remSummary.Failed++;
+                        remSummary.Items.Add(qRes);
+                    }
+                }
+                else
+                {
+                    remSummary = SecurityTriage.ApplyRemediations(
+                        selected,
+                        ct,
+                        delegate(string msg, int pct) { SetStatus(msg, pct); });
+                }
 
                 SetStatus("Повторный экспресс-триаж для обновления списка находок...", 80);
                 SecurityReport refreshed = SecurityTriage.RunExpressTriage(
@@ -749,6 +812,7 @@ namespace DiskTriage
                     SetBusy(false);
                     _securityReport = refreshed;
                     PopulateSecurityUi(refreshed);
+                    RefreshQuarantineButtonCount();
                     UpdateReportPreviewText();
 
                     StringBuilder sb = new StringBuilder();
@@ -787,15 +851,27 @@ namespace DiskTriage
             });
         }
 
-        private bool ShowSecurityRemediationConfirmDialog(List<SecurityFinding> selected, out bool createRestorePoint)
+        private bool ShowSecurityRemediationConfirmDialog(List<SecurityFinding> selected, out bool createRestorePoint, out bool isolatePayloads)
         {
             createRestorePoint = false;
+            isolatePayloads = false;
+            bool anyWithPayload = false;
+            for (int i = 0; i < selected.Count; i++)
+            {
+                if ((!string.IsNullOrEmpty(selected[i].PayloadFilePath) && File.Exists(selected[i].PayloadFilePath)) ||
+                    selected[i].RemediationKind == SecurityRemediationKind.QuarantineFile)
+                {
+                    anyWithPayload = true;
+                    break;
+                }
+            }
+
             using (Form dlg = new Form())
             {
                 Theme.StyleForm(dlg);
                 dlg.Text = "Подтверждение исправления находок безопасности";
-                dlg.Size = new Size(860, 560);
-                dlg.MinimumSize = new Size(680, 440);
+                dlg.Size = new Size(860, 580);
+                dlg.MinimumSize = new Size(680, 460);
                 dlg.StartPosition = FormStartPosition.CenterParent;
 
                 Panel banner = new Panel();
@@ -863,6 +939,10 @@ namespace DiskTriage
                     {
                         sb.AppendLine("   Обратимость: задача отключается (schtasks /DISABLE), но не удаляется.");
                     }
+                    if (!string.IsNullOrEmpty(f.PayloadFilePath) && File.Exists(f.PayloadFilePath))
+                    {
+                        sb.AppendLine("   Файл-источник: " + f.PayloadFilePath);
+                    }
                     sb.AppendLine();
                 }
                 txt.Text = sb.ToString();
@@ -871,7 +951,7 @@ namespace DiskTriage
 
                 Panel footer = new Panel();
                 footer.Dock = DockStyle.Bottom;
-                footer.Height = 96;
+                footer.Height = anyWithPayload ? 128 : 96;
                 footer.BackColor = Theme.BgSurface;
                 footer.Padding = new Padding(12, 8, 12, 10);
                 footer.Paint += delegate(object sender, PaintEventArgs e)
@@ -903,6 +983,21 @@ namespace DiskTriage
                     optsRow.Controls.Add(lblAdminHint);
                 }
 
+                DarkToggleSwitch chkQuarantinePayloads = null;
+                Panel optsRow2 = null;
+                if (anyWithPayload)
+                {
+                    optsRow2 = new Panel();
+                    optsRow2.Dock = DockStyle.Top;
+                    optsRow2.Height = 32;
+                    optsRow2.BackColor = Theme.BgSurface;
+
+                    chkQuarantinePayloads = new DarkToggleSwitch("Изолировать файлы-источники в Карантин (DTQ1 + SHA-256)", 410);
+                    chkQuarantinePayloads.Location = new Point(0, 2);
+                    chkQuarantinePayloads.Checked = true;
+                    optsRow2.Controls.Add(chkQuarantinePayloads);
+                }
+
                 Panel actionRow = new Panel();
                 actionRow.Dock = DockStyle.Fill;
                 actionRow.Padding = new Padding(0, 6, 0, 0);
@@ -929,6 +1024,7 @@ namespace DiskTriage
                 actionRow.Controls.Add(btnCancel);
 
                 footer.Controls.Add(actionRow);
+                if (optsRow2 != null) footer.Controls.Add(optsRow2);
                 footer.Controls.Add(optsRow);
 
                 dlg.AcceptButton = null;
@@ -938,7 +1034,54 @@ namespace DiskTriage
                 dlg.Controls.Add(footer);
                 bool confirmed = dlg.ShowDialog(this) == DialogResult.OK;
                 createRestorePoint = confirmed && isAdmin && chkRestorePoint.Checked;
+                isolatePayloads = confirmed && chkQuarantinePayloads != null && chkQuarantinePayloads.Checked;
                 return confirmed;
+            }
+        }
+
+        private void RefreshQuarantineButtonCount()
+        {
+            if (_btnSecQuarantine == null) return;
+            try
+            {
+                int count = QuarantineManager.ListEntries().Count;
+                _btnSecQuarantine.Text = string.Format("Карантин ({0})…", count);
+            }
+            catch
+            {
+                _btnSecQuarantine.Text = "Карантин…";
+            }
+        }
+
+        private void OnSecQuarantineClick(object sender, EventArgs e)
+        {
+            using (QuarantineDialog dlg = new QuarantineDialog())
+            {
+                dlg.ShowDialog(this);
+                RefreshQuarantineButtonCount();
+                if (dlg.Changed)
+                {
+                    UpdateReportPreviewText();
+                }
+            }
+        }
+
+        private void OnSecUnlockerClick(object sender, EventArgs e)
+        {
+            List<string> initial = new List<string>();
+            string selPath = GetSelectedFindingOpenPath();
+            if (!string.IsNullOrEmpty(selPath) && File.Exists(selPath))
+            {
+                initial.Add(selPath);
+            }
+            using (FileUnlockerDialog dlg = new FileUnlockerDialog(initial))
+            {
+                dlg.ShowDialog(this);
+                RefreshQuarantineButtonCount();
+                if (dlg.Changed)
+                {
+                    UpdateReportPreviewText();
+                }
             }
         }
 
@@ -1103,6 +1246,7 @@ namespace DiskTriage
                     SetBusy(false);
                     _securityReport = refreshed;
                     PopulateSecurityUi(refreshed);
+                    RefreshQuarantineButtonCount();
                     UpdateReportPreviewText();
 
                     StringBuilder sb = new StringBuilder();

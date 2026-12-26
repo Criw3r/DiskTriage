@@ -137,6 +137,11 @@ namespace DiskTriage
             _sliderTempProtection.ValueBadgeWidth = 42;
             _sliderTempProtection.SelectedIndexChanged += OnTempProtectionSliderChanged;
 
+            _btnLockedFiles = new DarkButton("Заблокированные (0)…", ButtonVariant.Caution, 198, 26);
+            _btnLockedFiles.Location = new Point(222, 4);
+            _btnLockedFiles.Visible = false;
+            _btnLockedFiles.Click += OnOpenLockedFilesDialogClick;
+
             _btnUpdateWinapp2 = new DarkButton("Обновить Winapp2.ini", ButtonVariant.Ghost, 168, 26);
             _btnUpdateWinapp2.Dock = DockStyle.Right;
             _btnUpdateWinapp2.Click += OnUpdateWinapp2Click;
@@ -152,6 +157,7 @@ namespace DiskTriage
             _lblWinapp2Status.Text = "Winapp2.ini: проверка...";
 
             filterRow2.Controls.Add(_sliderTempProtection);
+            filterRow2.Controls.Add(_btnLockedFiles);
             filterRow2.Controls.Add(_lblWinapp2Status);
             filterRow2.Controls.Add(_btnUpdateWinapp2);
 
@@ -1014,6 +1020,43 @@ namespace DiskTriage
                     if (p != null) e.Graphics.DrawLine(Theme.PenBorderSubtle, 0, 0, p.Width, 0);
                 };
 
+                if (string.Equals(item.Id, "yellow_vdisks", StringComparison.OrdinalIgnoreCase))
+                {
+                    DarkButton btnCopyVhdx = new DarkButton("Копировать команду сжатия VHDX", ButtonVariant.Secondary, 248, 30);
+                    btnCopyVhdx.Dock = DockStyle.Left;
+                    btnCopyVhdx.Click += delegate
+                    {
+                        string vhdxPath = "<путь_к_ext4.vhdx>";
+                        if (lvFiles.SelectedItems.Count > 0)
+                        {
+                            vhdxPath = lvFiles.SelectedItems[0].SubItems[1].Text;
+                        }
+                        else if (item.TopFiles != null && item.TopFiles.Count > 0)
+                        {
+                            vhdxPath = item.TopFiles[0].Path;
+                        }
+                        string cmd = "wsl --shutdown\r\n" +
+                                     "# Вариант 1 (Windows 10/11 Home и Pro, через diskpart от Администратора):\r\n" +
+                                     "diskpart\r\n" +
+                                     "select vdisk file=\"" + vhdxPath + "\"\r\n" +
+                                     "attach vdisk readonly\r\n" +
+                                     "compact vdisk\r\n" +
+                                     "detach vdisk\r\n" +
+                                     "exit\r\n" +
+                                     "# Вариант 2 (WSL2 с поддержкой sparse):\r\n" +
+                                     "# wsl --manage <ИмяДистрибутива> --set-sparse true";
+                        try
+                        {
+                            Clipboard.SetText(cmd);
+                            DarkMessageBox.Show(dlg, "Команда сжатия VHDX скопирована в буфер обмена.", "DiskTriage", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        catch
+                        {
+                        }
+                    };
+                    footer.Controls.Add(btnCopyVhdx);
+                }
+
                 DarkButton btnClose = new DarkButton("Закрыть", ButtonVariant.Secondary, 110, 30);
                 btnClose.Dock = DockStyle.Right;
                 btnClose.DialogResult = DialogResult.OK;
@@ -1435,6 +1478,7 @@ namespace DiskTriage
 
                     _txtCleanupDetails.Text = log.ToString();
                     _txtCleanupDetails.SelectTop();
+                    UpdateLockedFilesButton(dryRun ? null : _lastRealCleanSummary);
                     UpdateTotalFreedStatus();
                     UpdateReportPreviewText();
                     SetStatus(dryRun
@@ -1504,6 +1548,17 @@ namespace DiskTriage
                 _lastRealCleanSummary.JournalPath = latest.JournalPath;
                 _lastRealCleanSummary.JournalEntryCount = latest.JournalEntryCount;
             }
+            if (latest.LockedFilePaths != null && latest.LockedFilePaths.Count > 0)
+            {
+                HashSet<string> seenLocked = new HashSet<string>(_lastRealCleanSummary.LockedFilePaths, StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < latest.LockedFilePaths.Count && _lastRealCleanSummary.LockedFilePaths.Count < 200; i++)
+                {
+                    if (seenLocked.Add(latest.LockedFilePaths[i]))
+                    {
+                        _lastRealCleanSummary.LockedFilePaths.Add(latest.LockedFilePaths[i]);
+                    }
+                }
+            }
 
             for (int i = 0; i < latest.Items.Count; i++)
             {
@@ -1533,6 +1588,30 @@ namespace DiskTriage
                 else
                 {
                     _lastRealCleanSummary.Items.Add(incoming);
+                }
+            }
+        }
+
+        private void UpdateLockedFilesButton(CleanSummary summary)
+        {
+            if (_btnLockedFiles == null) return;
+            int count = (summary != null && summary.LockedFilePaths != null) ? summary.LockedFilePaths.Count : 0;
+            _btnLockedFiles.Visible = count > 0;
+            _btnLockedFiles.Text = string.Format("Заблокированные ({0})…", count);
+        }
+
+        private void OnOpenLockedFilesDialogClick(object sender, EventArgs e)
+        {
+            List<string> paths = (_lastRealCleanSummary != null && _lastRealCleanSummary.LockedFilePaths != null)
+                ? _lastRealCleanSummary.LockedFilePaths
+                : new List<string>();
+            using (FileUnlockerDialog dlg = new FileUnlockerDialog(paths))
+            {
+                dlg.ShowDialog(this);
+                if (dlg.Changed)
+                {
+                    RefreshDriveBar(GetSelectedDriveRoot(), false, 0L);
+                    RefreshQuarantineButtonCount();
                 }
             }
         }

@@ -13,7 +13,7 @@ using Microsoft.Win32;
 
 namespace DiskTriage
 {
-    public static class SecurityTriage
+    public static partial class SecurityTriage
     {
         public static SecurityReport RunExpressTriage(Action<string> progress)
         {
@@ -68,8 +68,30 @@ namespace DiskTriage
                 return report;
             }
 
-            if (progress != null) progress("Проверка процессов в Temp/AppData и нагрузки CPU...");
+            if (progress != null) progress("Проверка процессов в Temp/AppData/ProgramData и нагрузки CPU...");
             InspectProcesses(report, ct);
+            if (ct.IsCancellationRequested)
+            {
+                TrustStore.ApplyToReport(report);
+                ComputeVerdict(report);
+                return report;
+            }
+
+            if (progress != null) progress("Проверка WMI-подписок, IFEO, Winlogon и AppInit_DLLs...");
+            InspectWmiSubscriptions(report, ct);
+            InspectIfeoAndSilentExit(report, ct);
+            InspectWinlogonAndAppInit(report, ct);
+            if (ct.IsCancellationRequested)
+            {
+                TrustStore.ApplyToReport(report);
+                ComputeVerdict(report);
+                return report;
+            }
+
+            if (progress != null) progress("Проверка служб Windows, политик браузеров и Users\\Public...");
+            InspectSuspiciousServices(report, ct);
+            InspectBrowserPoliciesAndProxy(report, ct);
+            InspectPublicDropZone(report, ct);
 
             TrustStore.ApplyToReport(report);
             ComputeVerdict(report);
@@ -320,6 +342,7 @@ namespace DiskTriage
                         f.Title = string.Format("[{0}] {1}", label, name);
                         f.Detail = val;
                         f.Path = ExtractExecutablePath(val);
+                        f.PayloadFilePath = ResolveExistingPayloadPath(f.Path);
                         if (!string.IsNullOrEmpty(name))
                         {
                             f.RemediationKind = SecurityRemediationKind.RemoveStartupRunValue;
@@ -363,13 +386,34 @@ namespace DiskTriage
                     }
                     string ext = Path.GetExtension(name).ToLowerInvariant();
                     bool suspicious = (ext == ".vbs" || ext == ".js" || ext == ".bat" || ext == ".cmd" || ext == ".ps1" || ext == ".hta" || ext == ".scr");
+                    string detailText = file;
+                    string payloadFile = file;
+
+                    if (ext == ".lnk")
+                    {
+                        string lnkCmd = ResolveShortcutCommandLine(file);
+                        if (!string.IsNullOrEmpty(lnkCmd))
+                        {
+                            detailText = file + " -> " + lnkCmd;
+                            string lnkExe = ResolveExistingPayloadPath(ExtractExecutablePath(lnkCmd));
+                            if (!string.IsNullOrEmpty(lnkExe))
+                            {
+                                payloadFile = lnkExe;
+                            }
+                            if (IsSuspiciousCommandLine(lnkCmd))
+                            {
+                                suspicious = true;
+                            }
+                        }
+                    }
 
                     SecurityFinding f = new SecurityFinding();
                     f.Severity = suspicious ? "WARN" : "INFO";
                     f.Category = "Автозагрузка";
                     f.Title = string.Format("[{0}] {1}", label, name);
-                    f.Detail = file;
+                    f.Detail = detailText;
                     f.Path = file;
+                    f.PayloadFilePath = payloadFile;
                     f.RemediationKind = SecurityRemediationKind.RecycleStartupShortcut;
                     f.RemediationTarget = file;
                     f.RemediationLabel = "Переместить файл в Корзину";
@@ -436,6 +480,19 @@ namespace DiskTriage
                 doc.XmlResolver = null;
                 doc.Load(filePath);
 
+                // Пропускаем уже отключённые задачи (<Settings><Enabled>false</Enabled></Settings>)
+                XmlNodeList enabledNodes = doc.GetElementsByTagName("Enabled");
+                for (int e = 0; e < enabledNodes.Count; e++)
+                {
+                    XmlNode en = enabledNodes[e];
+                    if (en.ParentNode != null &&
+                        string.Equals(en.ParentNode.LocalName, "Settings", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals((en.InnerText ?? "").Trim(), "false", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                }
+
                 XmlNodeList execNodes = doc.GetElementsByTagName("Exec");
                 for (int i = 0; i < execNodes.Count; i++)
                 {
@@ -468,6 +525,7 @@ namespace DiskTriage
                             : ("Подозрительная задача: " + relName);
                         f.Detail = fullCmd;
                         f.Path = filePath;
+                        f.PayloadFilePath = ResolveExistingPayloadPath(ExtractExecutablePath(fullCmd));
                         f.RemediationKind = SecurityRemediationKind.DisableScheduledTask;
                         f.RemediationTarget = taskPath;
                         f.RemediationLabel = "Отключить задачу планировщика";
@@ -476,6 +534,44 @@ namespace DiskTriage
                         {
                             report.SuspiciousTasks.Add(f);
                             report.Findings.Add(f);
+                        }
+                    }
+                }
+
+                // Проверка ComHandler вне Microsoft\Windows (COM-hijack persistence)
+                if (!insideMicrosoftWindows)
+                {
+                    XmlNodeList comNodes = doc.GetElementsByTagName("ComHandler");
+                    for (int i = 0; i < comNodes.Count; i++)
+                    {
+                        string clsid = "";
+                        XmlNode node = comNodes[i];
+                        for (int c = 0; c < node.ChildNodes.Count; c++)
+                        {
+                            if (string.Equals(node.ChildNodes[c].LocalName, "ClassId", StringComparison.OrdinalIgnoreCase))
+                            {
+                                clsid = (node.ChildNodes[c].InnerText ?? "").Trim();
+                            }
+                        }
+                        if (!string.IsNullOrEmpty(clsid))
+                        {
+                            string relName = filePath.Length > tasksRoot.Length ? filePath.Substring(tasksRoot.Length) : Path.GetFileName(filePath);
+                            string taskPath = relName.StartsWith("\\", StringComparison.Ordinal) ? relName : ("\\" + relName);
+                            SecurityFinding f = new SecurityFinding();
+                            f.Severity = "WARN";
+                            f.Category = "Планировщик задач";
+                            f.Title = "Задача ComHandler: " + relName;
+                            f.Detail = "CLSID: " + clsid;
+                            f.Path = filePath;
+                            f.RemediationKind = SecurityRemediationKind.DisableScheduledTask;
+                            f.RemediationTarget = taskPath;
+                            f.RemediationLabel = "Отключить задачу планировщика";
+                            f.RequiresAdmin = true;
+                            lock (report.SyncRoot)
+                            {
+                                report.SuspiciousTasks.Add(f);
+                                report.Findings.Add(f);
+                            }
                         }
                     }
                 }
@@ -577,7 +673,8 @@ namespace DiskTriage
                         bool inTempOrAppData =
                             path.IndexOf("\\Temp\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             path.IndexOf("\\AppData\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            path.IndexOf("\\Users\\Public\\", StringComparison.OrdinalIgnoreCase) >= 0;
+                            path.IndexOf("\\Users\\Public\\", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            path.IndexOf("\\ProgramData\\", StringComparison.OrdinalIgnoreCase) >= 0;
 
                         if (inTempOrAppData)
                         {
@@ -588,9 +685,10 @@ namespace DiskTriage
                                 SecurityFinding f = new SecurityFinding();
                                 f.Severity = path.IndexOf("\\Temp\\", StringComparison.OrdinalIgnoreCase) >= 0 ? "ALERT" : "WARN";
                                 f.Category = "Процессы";
-                                f.Title = string.Format("Неподписанный процесс из Temp/AppData: {0} (PID {1})", p.ProcessName, p.Id);
+                                f.Title = string.Format("Неподписанный процесс из Temp/AppData/ProgramData: {0} (PID {1})", p.ProcessName, p.Id);
                                 f.Detail = path;
                                 f.Path = path;
+                                f.PayloadFilePath = path;
                                 f.RemediationKind = SecurityRemediationKind.TerminateProcess;
                                 f.RemediationTarget = p.Id.ToString(CultureInfo.InvariantCulture);
                                 f.RemediationSubTarget = p.ProcessName ?? "";
@@ -1423,6 +1521,38 @@ namespace DiskTriage
                     RemediateTerminateProcess(finding, res);
                     break;
 
+                case SecurityRemediationKind.RemoveWmiSubscription:
+                    RemediateWmiSubscription(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RemoveIfeoHijack:
+                    RemediateIfeoHijack(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RestoreWinlogonValue:
+                    RemediateWinlogonValue(finding, res);
+                    break;
+
+                case SecurityRemediationKind.ClearAppInitDlls:
+                    RemediateAppInitDlls(finding, res);
+                    break;
+
+                case SecurityRemediationKind.DisableSuspiciousService:
+                    RemediateDisableService(finding, res, ct);
+                    break;
+
+                case SecurityRemediationKind.RemoveBrowserForceExtension:
+                    RemediateBrowserForceExtension(finding, res);
+                    break;
+
+                case SecurityRemediationKind.DisableSystemProxy:
+                    RemediateDisableSystemProxy(finding, res);
+                    break;
+
+                case SecurityRemediationKind.QuarantineFile:
+                    RemediateQuarantineFile(finding, res, ct);
+                    break;
+
                 default:
                     res.Success = false;
                     res.Message = "Для этой находки не предусмотрено автоматическое исправление.";
@@ -1866,18 +1996,6 @@ namespace DiskTriage
             string verPart = dash > 0 ? dirName.Substring(0, dash) : dirName;
             Version v;
             return Version.TryParse(verPart, out v) ? v : null;
-        }
-
-        private static bool IsSuspiciousCommandLine(string cmd)
-        {
-            if (string.IsNullOrEmpty(cmd)) return false;
-            string lower = cmd.ToLowerInvariant();
-            if (lower.Contains("\\temp\\") || lower.Contains("%temp%")) return true;
-            if (lower.Contains("powershell") && (lower.Contains("-enc") || lower.Contains("-encodedcommand") || lower.Contains("hidden") || lower.Contains("downloadstring") || lower.Contains("iex"))) return true;
-            if (lower.Contains("mshta") || lower.Contains("regsvr32 /s /u") || lower.Contains("certutil -urlcache") || lower.Contains("bitsadmin /transfer")) return true;
-            if (lower.Contains("\\users\\public\\")) return true;
-            if ((lower.Contains("wscript") || lower.Contains("cscript")) && lower.Contains("\\appdata\\")) return true;
-            return false;
         }
 
         private static string ExtractExecutablePath(string commandLine)

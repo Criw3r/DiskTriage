@@ -146,11 +146,14 @@ namespace DiskTriage
                 dumpsItem.IsChecked = true;
                 AddFileTarget(dumpsItem, Path.Combine(root, "Windows\\MEMORY.DMP"));
                 AddDirTarget(dumpsItem, Path.Combine(root, "Windows\\Minidump"));
+                AddDirTarget(dumpsItem, Path.Combine(root, "Windows\\LiveKernelReports"));
                 AddDirTarget(dumpsItem, Path.Combine(root, "ProgramData\\Microsoft\\Windows\\WER\\ReportArchive"));
                 AddDirTarget(dumpsItem, Path.Combine(root, "ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"));
+                AddDirTarget(dumpsItem, Path.Combine(root, "ProgramData\\Microsoft\\Windows\\WER\\Temp"));
                 for (int i = 0; i < userProfiles.Count; i++)
                 {
                     AddDirTarget(dumpsItem, Path.Combine(userProfiles[i], "AppData\\Local\\CrashDumps"));
+                    AddDirTarget(dumpsItem, Path.Combine(userProfiles[i], "AppData\\Local\\CrashReportClient"));
                 }
                 items.Add(dumpsItem);
 
@@ -180,6 +183,7 @@ namespace DiskTriage
                 AddDirTarget(logsItem, Path.Combine(root, "Windows\\Logs\\CBS"));
                 AddDirTarget(logsItem, Path.Combine(root, "Windows\\Logs\\DISM"));
                 AddDirTarget(logsItem, Path.Combine(root, "Windows\\Logs\\MoSetup"));
+                AddPatternTarget(logsItem, Path.Combine(root, "Windows\\Logs\\WindowsUpdate"), "*.etl", false);
                 items.Add(logsItem);
             }
 
@@ -508,6 +512,10 @@ namespace DiskTriage
                 AddDirTarget(devItem, Path.Combine(u, ".gradle\\caches"));
                 AddDirTarget(devItem, Path.Combine(u, ".m2\\repository"));
                 AddDirTarget(devItem, Path.Combine(u, ".cargo\\registry\\cache"));
+                AddDirTarget(devItem, Path.Combine(u, ".bun\\install\\cache"));
+                AddDirTarget(devItem, Path.Combine(u, ".conda\\pkgs"));
+                AddDirTarget(devItem, Path.Combine(u, "AppData\\Local\\conda\\conda\\pkgs"));
+                AddDirTarget(devItem, Path.Combine(u, "AppData\\Local\\JetBrains\\Toolbox\\download"));
                 AddWildcardSubdirTargets(devItem, Path.Combine(u, "AppData\\Local\\JetBrains"), "*", "caches");
                 AddWildcardSubdirTargets(devItem, Path.Combine(u, "AppData\\Local\\JetBrains"), "*", "log");
                 AddDirTarget(devItem, Path.Combine(u, "AppData\\Roaming\\Code\\Cache"));
@@ -641,6 +649,33 @@ namespace DiskTriage
                 hiberOff.IsChecked = false;
                 hiberOff.RequiresAdmin = true;
                 items.Add(hiberOff);
+
+                CleanupItem oldDriversItem = new CleanupItem();
+                oldDriversItem.Id = "yellow_old_drivers";
+                oldDriversItem.Name = "Устаревшие дубликаты драйверов (DriverStore через pnputil)";
+                oldDriversItem.Category = "Система Windows";
+                oldDriversItem.Zone = RiskZone.Yellow;
+                oldDriversItem.ActionType = CleanupActionType.DriverStoreClean;
+                oldDriversItem.Description = "Находит старые неактивные версии драйверов (NVIDIA/AMD/Intel/Realtek и др.) через pnputil и WMI Win32_PnPSignedDriver. Активные драйверы, самая новая версия каждого устройства и FIRMWARE всегда сохраняются.";
+                oldDriversItem.Warning = "Удаление выполняется штатным pnputil /delete-driver строго БЕЗ /force. Рекомендуется создать точку восстановления перед очисткой.";
+                oldDriversItem.DefaultChecked = false;
+                oldDriversItem.IsChecked = false;
+                oldDriversItem.RequiresAdmin = true;
+                oldDriversItem.PrimaryOpenPath = Path.Combine(root, "Windows\\System32\\DriverStore\\FileRepository");
+                items.Add(oldDriversItem);
+
+                CleanupItem compactOsItem = new CleanupItem();
+                compactOsItem.Id = "yellow_compact_os";
+                compactOsItem.Name = "Сжатие системных файлов Windows (CompactOS — экономия 2–4 ГБ)";
+                compactOsItem.Category = "Система Windows";
+                compactOsItem.Zone = RiskZone.Yellow;
+                compactOsItem.ActionType = CleanupActionType.CompactOsEnable;
+                compactOsItem.Description = "Включает встроенное прозрачное NTFS-сжатие системных бинарных файлов Windows (compact.exe /CompactOS:always) без удаления файлов.";
+                compactOsItem.Warning = "Операция занимает 2–5 минут и полностью обратима командой compact /CompactOS:never. Не рекомендуется для медленных HDD.";
+                compactOsItem.DefaultChecked = false;
+                compactOsItem.IsChecked = false;
+                compactOsItem.RequiresAdmin = true;
+                items.Add(compactOsItem);
             }
 
             // Установщики в Downloads (*.exe, *.msi, *.iso), включая перенесённые на D:/E:
@@ -690,6 +725,8 @@ namespace DiskTriage
                 AddDirTarget(winOldItem, Path.Combine(root, "Windows.old"));
                 AddDirTarget(winOldItem, Path.Combine(root, "$WINDOWS.~BT"));
                 AddDirTarget(winOldItem, Path.Combine(root, "$WINDOWS.~WS"));
+                AddDirTarget(winOldItem, Path.Combine(root, "$GetCurrent"));
+                AddDirTarget(winOldItem, Path.Combine(root, "$SysReset"));
                 items.Add(winOldItem);
 
                 // Распакованные папки драйверов — строго на ОС-диске и InspectOnly
@@ -1007,11 +1044,12 @@ namespace DiskTriage
             vdiskItem.Zone = RiskZone.Yellow;
             vdiskItem.ActionType = CleanupActionType.InspectOnly;
             vdiskItem.InspectOnly = true;
-            vdiskItem.Description = "Показывает крупные виртуальные диски Docker Desktop, WSL2 (ext4.vhdx), Hyper-V, VirtualBox и VMware. Автоудаление запрещено.";
-            vdiskItem.Warning = "Сжатие Docker/WSL выполняется штатными командами (docker system prune / optimize-vhd).";
+            vdiskItem.Description = "Показывает крупные виртуальные диски Docker Desktop, WSL2 (ext4.vhdx, включая нестандартные пути Lxss), Hyper-V, VirtualBox и VMware. Автоудаление запрещено.";
+            vdiskItem.Warning = "Сжатие WSL2 (Home и Pro): wsl --shutdown, затем diskpart -> select vdisk file=\"<путь>\" -> attach vdisk readonly -> compact vdisk -> detach vdisk (или wsl --manage <Distro> --set-sparse true).";
             vdiskItem.DefaultChecked = false;
             vdiskItem.IsChecked = false;
             AddPatternTarget(vdiskItem, Path.Combine(root, "ProgramData\\DockerDesktop"), "*.vhdx", true);
+            AddWslLxssVhdxTargets(vdiskItem, root);
             for (int i = 0; i < userProfiles.Count; i++)
             {
                 string u = userProfiles[i];
@@ -1050,6 +1088,66 @@ namespace DiskTriage
                 AddDirTarget(outlookItem, Path.Combine(redirectedDocuments, "Outlook Files"));
             }
             items.Add(outlookItem);
+
+            // Заброшенные артефакты разработки (node_modules / .venv / target >= 100 МБ и старше 30 дней — только обзор)
+            CleanupItem devArtifactsItem = new CleanupItem();
+            devArtifactsItem.Id = "inspect_dev_artifacts";
+            devArtifactsItem.Name = "Заброшенные зависимости проектов (node_modules, .venv, Rust target >= 100 МБ, >30 дн — только обзор)";
+            devArtifactsItem.Category = "Только обзор";
+            devArtifactsItem.Zone = RiskZone.Yellow;
+            devArtifactsItem.ActionType = CleanupActionType.InspectOnly;
+            devArtifactsItem.InspectOnly = true;
+            devArtifactsItem.Description = "Собирается во время основного сканирования без лишнего обхода диска. Проверяются маркеры проекта (package.json, pyvenv.cfg, Cargo.toml) и дата последнего изменения (>30 дней).";
+            devArtifactsItem.Warning = "Откройте папку проекта перед удалением, чтобы убедиться, что окружение легко пересобирается (npm install / pip / cargo).";
+            devArtifactsItem.DefaultChecked = false;
+            devArtifactsItem.IsChecked = false;
+            items.Add(devArtifactsItem);
+
+            // Зависшие загрузки Steam (steamapps\downloading — только обзор)
+            CleanupItem steamDlItem = new CleanupItem();
+            steamDlItem.Id = "inspect_steam_downloading";
+            steamDlItem.Name = "Незавершённые загрузки Steam (steamapps\\downloading — только обзор)";
+            steamDlItem.Category = "Только обзор";
+            steamDlItem.Zone = RiskZone.Yellow;
+            steamDlItem.ActionType = CleanupActionType.InspectOnly;
+            steamDlItem.InspectOnly = true;
+            steamDlItem.Description = "Показывает временные файлы загрузок и обновлений Steam (часто 10–80 ГБ при прерванных скачиваниях). Автоудаление отключено.";
+            steamDlItem.Warning = "Очищайте через Steam (Настройки -> Загрузки -> Очистить кэш загрузок) или вручную, когда Steam закрыт.";
+            steamDlItem.DefaultChecked = false;
+            steamDlItem.IsChecked = false;
+            AddDirTarget(steamDlItem, Path.Combine(root, "Program Files (x86)\\Steam\\steamapps\\downloading"));
+            AddDirTarget(steamDlItem, Path.Combine(root, "Steam\\steamapps\\downloading"));
+            for (int s = 0; s < steamLibrariesOnDrive.Count; s++)
+            {
+                AddDirTarget(steamDlItem, Path.Combine(steamLibrariesOnDrive[s], "steamapps\\downloading"));
+            }
+            items.Add(steamDlItem);
+
+            // Универсальный автопоиск кэшей остальных программ (Electron / CEF / WebView2 / Qt) — строго после всех встроенных категорий для полной дедупликации!
+            CleanupItem autoCacheItem = new CleanupItem();
+            autoCacheItem.Id = "green_autocache";
+            autoCacheItem.Name = "Автопоиск кэшей остальных программ (Electron, WebView2, CEF, Qt)";
+            autoCacheItem.Category = "Приложения (автопоиск)";
+            autoCacheItem.Zone = RiskZone.Green;
+            autoCacheItem.ActionType = CleanupActionType.DeleteDirectoryContents;
+            autoCacheItem.Description = "Автоматически находит движковые кэши (GPUCache, Code Cache, DawnCache, ShaderCache, Cache_Data, Crashpad\\reports) у остальных приложений в AppData. Логины (Local Storage, Cookies, IndexedDB) и уже учтённые категории защищены.";
+            autoCacheItem.DefaultChecked = true;
+            autoCacheItem.IsChecked = true;
+            List<CleanupTarget> autoTargets = AutoCacheHunter.Discover(userProfiles, items);
+            for (int a = 0; a < autoTargets.Count; a++)
+            {
+                AddDirTarget(autoCacheItem, autoTargets[a].Path);
+            }
+            int insertIdx = items.Count;
+            for (int k = 0; k < items.Count; k++)
+            {
+                if (items[k].Zone != RiskZone.Green)
+                {
+                    insertIdx = k;
+                    break;
+                }
+            }
+            items.Insert(insertIdx, autoCacheItem);
 
             // Внешняя открытая база Winapp2.ini (MoscaDotTo/Winapp2) — только найденные на ПК приложения, DefaultChecked = false
             if (includeWinapp2)
@@ -1114,7 +1212,8 @@ namespace DiskTriage
                 string.Equals(itemId, "green_messengers", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(itemId, "green_office", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(itemId, "green_media", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(itemId, "green_pkg_temp", StringComparison.OrdinalIgnoreCase))
+                string.Equals(itemId, "green_pkg_temp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(itemId, "green_autocache", StringComparison.OrdinalIgnoreCase))
             {
                 return true;
             }
@@ -1416,6 +1515,43 @@ namespace DiskTriage
                 {
                     AddFileTarget(item, ext4);
                 }
+            }
+        }
+
+        private static void AddWslLxssVhdxTargets(CleanupItem item, string targetDriveRoot)
+        {
+            try
+            {
+                using (RegistryKey lxss = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Lxss", false))
+                {
+                    if (lxss == null) return;
+                    string[] subNames = lxss.GetSubKeyNames();
+                    for (int i = 0; i < subNames.Length; i++)
+                    {
+                        try
+                        {
+                            using (RegistryKey distro = lxss.OpenSubKey(subNames[i], false))
+                            {
+                                if (distro == null) continue;
+                                string basePath = distro.GetValue("BasePath") as string;
+                                if (string.IsNullOrEmpty(basePath)) continue;
+                                string cleaned = FormatHelper.StripLongPath(basePath.Trim().Trim('"'));
+                                if (!cleaned.StartsWith(targetDriveRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                                string ext4 = Path.Combine(cleaned, "ext4.vhdx");
+                                if (NativeWin32.ExistsSafe(ext4))
+                                {
+                                    AddFileTarget(item, ext4);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            catch
+            {
             }
         }
 

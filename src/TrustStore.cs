@@ -26,6 +26,14 @@ namespace DiskTriage
                 case SecurityRemediationKind.RecycleStartupShortcut:
                 case SecurityRemediationKind.DisableScheduledTask:
                 case SecurityRemediationKind.CommentHostsEntry:
+                case SecurityRemediationKind.RemoveWmiSubscription:
+                case SecurityRemediationKind.RemoveIfeoHijack:
+                case SecurityRemediationKind.RestoreWinlogonValue:
+                case SecurityRemediationKind.ClearAppInitDlls:
+                case SecurityRemediationKind.DisableSuspiciousService:
+                case SecurityRemediationKind.RemoveBrowserForceExtension:
+                case SecurityRemediationKind.DisableSystemProxy:
+                case SecurityRemediationKind.QuarantineFile:
                     return true;
                 default:
                     return false;

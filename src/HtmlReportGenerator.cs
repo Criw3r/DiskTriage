@@ -192,10 +192,14 @@ namespace DiskTriage
                 sb.AppendLine("  <div class=\"info-note\">");
                 if (scan.SystemInfo != null)
                 {
+                    string compactStr = !string.IsNullOrEmpty(scan.SystemInfo.CompactOsStatus)
+                        ? (" &bull; CompactOS: " + Escape(scan.SystemInfo.CompactOsStatus))
+                        : "";
                     sb.AppendLine("    <b>Системные зоны:</b> VSS: " + Escape(scan.SystemInfo.VssDetails) +
                         " &bull; WinSxS (hardlinks): <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.WinSxSBytes)) + "</span>" +
                         " &bull; hiberfil: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.HiberfilBytes)) + "</span>" +
-                        " &bull; Корзина: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.RecycleBinBytes)) + "</span><br/>");
+                        " &bull; Корзина: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.RecycleBinBytes)) + "</span>" +
+                        compactStr + "<br/>");
                 }
                 if (scan.UnaccountedSystemBytes > 5L * 1024 * 1024 * 1024)
                 {
@@ -362,6 +366,37 @@ namespace DiskTriage
             else
             {
                 sb.AppendLine("  <p class=\"empty-note\">Проверка безопасности не запускалась.</p>");
+            }
+
+            // Quarantine summary (if any entries exist)
+            List<QuarantineEntry> qEntries = QuarantineManager.ListEntries();
+            if (qEntries != null && qEntries.Count > 0)
+            {
+                long qBytes = 0;
+                for (int i = 0; i < qEntries.Count; i++) qBytes += qEntries[i].SizeBytes;
+                sb.AppendLine("  <div class=\"info-note\">");
+                sb.AppendLine("    <b>Карантин DiskTriage:</b> изолировано файлов — <span class=\"mono\">" + qEntries.Count.ToString(CultureInfo.InvariantCulture) +
+                    "</span> (<span class=\"mono\">" + Escape(FormatHelper.FormatBytes(qBytes)) + "</span>). Восстановление доступно в окне «Карантин…» на вкладке «Безопасность».");
+                sb.AppendLine("  </div>");
+            }
+
+            // Orphaned leftovers section (if scanned)
+            if (scan != null && scan.Leftovers != null && scan.Leftovers.Count > 0)
+            {
+                sb.AppendLine("  <h2>Найденные осиротевшие хвосты программ</h2>");
+                sb.AppendLine("  <table>");
+                sb.AppendLine("    <thead><tr><th>Папка</th><th>Путь</th><th class=\"num\">Размер</th><th>Уверенность</th><th>Примечание</th></tr></thead>");
+                sb.AppendLine("    <tbody>");
+                int limit = Math.Min(20, scan.Leftovers.Count);
+                for (int i = 0; i < limit; i++)
+                {
+                    LeftoverEntry lo = scan.Leftovers[i];
+                    string cClass = lo.HasSavesWarning ? "tag-warn" : (string.Equals(lo.Confidence, "High", StringComparison.OrdinalIgnoreCase) ? "tag-ok" : "tag-info");
+                    string cLabel = string.Equals(lo.Confidence, "High", StringComparison.OrdinalIgnoreCase) ? "ВЫСОКАЯ" : "СРЕДНЯЯ";
+                    sb.AppendLine("      <tr><td>" + Escape(lo.FolderName) + "</td><td class=\"path-cell\">" + Escape(lo.FullPath) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(lo.SizeBytes)) + "</td><td><span class=\"tag " + cClass + "\">" + cLabel + "</span></td><td>" + Escape(lo.Note) + "</td></tr>");
+                }
+                sb.AppendLine("    </tbody>");
+                sb.AppendLine("  </table>");
             }
 
             // Yellow zone recommendations

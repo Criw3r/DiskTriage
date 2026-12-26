@@ -58,18 +58,19 @@ namespace DiskTriage
 
             _subTabsDisk = new DarkSubTabBar();
             _subTabsDisk.Dock = DockStyle.Left;
-            _subTabsDisk.Width = 560;
+            _subTabsDisk.Width = 600;
             _subTabsDisk.AddTab("folders", "Тяжёлые папки");
             _subTabsDisk.AddTab("files", "Крупные файлы");
             _subTabsDisk.AddTab("programs", "Игры и программы");
+            _subTabsDisk.AddTab("leftovers", "Хвосты программ");
             _subTabsDisk.SelectedIndexChanged += delegate { SwitchDiskSubView(_subTabsDisk.SelectedIndex); };
 
             _pnlDiskActions = new Panel();
             _pnlDiskActions.Dock = DockStyle.Right;
-            _pnlDiskActions.Width = 408;
+            _pnlDiskActions.Width = 376;
             _pnlDiskActions.BackColor = Theme.BgBase;
 
-            _btnWinDirStat = new DarkButton("WinDirStat (tools\\)", ButtonVariant.Ghost, 194, 28);
+            _btnWinDirStat = new DarkButton("WinDirStat (tools\\)", ButtonVariant.Ghost, 184, 28);
             _btnWinDirStat.Dock = DockStyle.Right;
             _btnWinDirStat.Click += OnLaunchWinDirStatClick;
 
@@ -77,7 +78,7 @@ namespace DiskTriage
             spDisk.Dock = DockStyle.Right;
             spDisk.Width = 8;
 
-            _btnOpenDiskItem = new DarkButton("Открыть в Проводнике", ButtonVariant.Secondary, 178, 28);
+            _btnOpenDiskItem = new DarkButton("Открыть в Проводнике", ButtonVariant.Secondary, 174, 28);
             _btnOpenDiskItem.Dock = DockStyle.Right;
             _btnOpenDiskItem.Click += OnOpenSelectedDiskItemClick;
 
@@ -146,9 +147,13 @@ namespace DiskTriage
             // View C: Interactive Games & Programs Manager
             BuildAppsAndGamesSubView();
 
+            // View D: Orphaned Leftovers (LeftoverHunter)
+            BuildLeftoversSubView();
+
             _pnlDiskViewHost.Controls.Add(_viewTopFolders);
             _pnlDiskViewHost.Controls.Add(_viewLargeFiles);
             _pnlDiskViewHost.Controls.Add(_viewPrograms);
+            _pnlDiskViewHost.Controls.Add(_viewLeftovers);
 
             // Row 4: Telemetry strip
             Panel statsBar = new Panel();
@@ -362,7 +367,8 @@ namespace DiskTriage
             _viewTopFolders.Visible = (idx == 0);
             _viewLargeFiles.Visible = (idx == 1);
             _viewPrograms.Visible = (idx == 2);
-            _pnlDiskActions.Visible = (idx != 2);
+            _viewLeftovers.Visible = (idx == 3);
+            _pnlDiskActions.Visible = (idx == 0 || idx == 1);
 
             if (idx == 0)
             {
@@ -374,10 +380,403 @@ namespace DiskTriage
                 _viewLargeFiles.BringToFront();
                 _lvLargeFiles.AdjustFillColumn();
             }
-            else
+            else if (idx == 2)
             {
                 _viewPrograms.BringToFront();
                 _lvPrograms.AdjustFillColumn();
+            }
+            else
+            {
+                _viewLeftovers.BringToFront();
+                _lvLeftovers.AdjustFillColumn();
+            }
+        }
+
+        // =========================================================================
+        // Orphaned Leftovers Hunter (Tab 1 -> Sub-tab 4)
+        // =========================================================================
+        private void BuildLeftoversSubView()
+        {
+            _viewLeftovers = new Panel();
+            _viewLeftovers.Dock = DockStyle.Fill;
+            _viewLeftovers.BackColor = Theme.BgBase;
+
+            Panel topBar = new Panel();
+            topBar.Dock = DockStyle.Top;
+            topBar.Height = 38;
+            topBar.BackColor = Theme.BgSurface;
+            topBar.Padding = new Padding(8, 5, 8, 5);
+            topBar.Paint += DrawBoxBorderPaint;
+
+            _btnScanLeftovers = new DarkButton("Найти хвосты", ButtonVariant.Primary, 134, 28);
+            _btnScanLeftovers.Dock = DockStyle.Left;
+            _btnScanLeftovers.Click += OnScanLeftoversClick;
+
+            Panel spL1 = new Panel();
+            spL1.Dock = DockStyle.Left;
+            spL1.Width = 8;
+
+            _btnOpenLeftoverFolder = new DarkButton("Открыть папку", ButtonVariant.Secondary, 128, 28);
+            _btnOpenLeftoverFolder.Dock = DockStyle.Left;
+            _btnOpenLeftoverFolder.Enabled = false;
+            _btnOpenLeftoverFolder.Click += OnOpenLeftoverFolderClick;
+
+            _btnRecycleLeftovers = new DarkButton("В Корзину", ButtonVariant.Caution, 122, 28);
+            _btnRecycleLeftovers.Dock = DockStyle.Right;
+            _btnRecycleLeftovers.Enabled = false;
+            _btnRecycleLeftovers.Click += OnRecycleLeftoversClick;
+
+            _lblLeftoversSummary = new Label();
+            _lblLeftoversSummary.Dock = DockStyle.Fill;
+            _lblLeftoversSummary.Font = Theme.FontSmall;
+            _lblLeftoversSummary.ForeColor = Theme.TextSecondary;
+            _lblLeftoversSummary.TextAlign = ContentAlignment.MiddleLeft;
+            _lblLeftoversSummary.Padding = new Padding(12, 0, 12, 0);
+            _lblLeftoversSummary.AutoEllipsis = true;
+            _lblLeftoversSummary.Text = "Нажмите «Найти хвосты» для поиска осиротевших папок удалённых программ (≥ 50 МБ, не менялись ≥ 30 дней).";
+
+            topBar.Controls.Add(_lblLeftoversSummary);
+            topBar.Controls.Add(_btnRecycleLeftovers);
+            topBar.Controls.Add(_btnOpenLeftoverFolder);
+            topBar.Controls.Add(spL1);
+            topBar.Controls.Add(_btnScanLeftovers);
+
+            Panel gap = new Panel();
+            gap.Dock = DockStyle.Top;
+            gap.Height = 6;
+            gap.BackColor = Theme.BgBase;
+
+            _lvLeftovers = new DarkListView();
+            _lvLeftovers.CustomCheckBoxes = true;
+            _lvLeftovers.Columns.Add("Папка", 160);
+            _lvLeftovers.Columns.Add("Путь", 290);
+            _lvLeftovers.Columns.Add("Размер", 96, HorizontalAlignment.Right);
+            _lvLeftovers.Columns.Add("Не менялась", 104, HorizontalAlignment.Right);
+            _lvLeftovers.Columns.Add("Уверенность", 96);
+            _lvLeftovers.Columns.Add("Примечание", 240);
+            _lvLeftovers.FillColumnIndex = 5;
+            _lvLeftovers.SelectedIndexChanged += delegate { UpdateLeftoversActionButtons(); };
+            _lvLeftovers.ItemCustomCheckedChanged += delegate { UpdateLeftoversActionButtons(); };
+            _lvLeftovers.DoubleClick += OnOpenLeftoverFolderClick;
+            _lvLeftovers.ContextMenuStrip = BuildPathContextMenu(delegate
+            {
+                if (_lvLeftovers.SelectedItems.Count == 0) return null;
+                LeftoverEntry entry = _lvLeftovers.SelectedItems[0].Tag as LeftoverEntry;
+                return entry != null ? entry.FullPath : null;
+            }, false);
+
+            _viewLeftovers.Controls.Add(DarkListView.WrapInBorder(_lvLeftovers));
+            _viewLeftovers.Controls.Add(gap);
+            _viewLeftovers.Controls.Add(topBar);
+        }
+
+        private void UpdateLeftoversActionButtons()
+        {
+            if (_btnScanLeftovers == null) return;
+            _btnScanLeftovers.Enabled = !_isBusy;
+            bool hasSel = !_isBusy && _lvLeftovers != null && _lvLeftovers.SelectedItems.Count > 0;
+            _btnOpenLeftoverFolder.Enabled = hasSel;
+            int checkedCount = _lvLeftovers != null ? _lvLeftovers.GetCheckedItems().Count : 0;
+            _btnRecycleLeftovers.Enabled = !_isBusy && checkedCount > 0;
+            _btnRecycleLeftovers.Text = checkedCount > 0
+                ? string.Format("В Корзину ({0})", checkedCount)
+                : "В Корзину";
+        }
+
+        private void OnScanLeftoversClick(object sender, EventArgs e)
+        {
+            if (_isBusy) return;
+            string driveRoot = GetSelectedDriveRoot();
+            SetBusy(true, true);
+            ResetCts();
+            CancellationToken ct = _cts.Token;
+            SetStatus("Поиск осиротевших хвостов программ на " + driveRoot + "...", 15);
+
+            List<InstalledProgramEntry> progsCopy = new List<InstalledProgramEntry>(_allPrograms);
+            List<DetectedAppEntry> appsCopy = new List<DetectedAppEntry>(_detectedApps);
+
+            Task.Run(delegate
+            {
+                List<LeftoverEntry> found = LeftoverHunter.Scan(
+                    driveRoot,
+                    progsCopy,
+                    appsCopy,
+                    ct,
+                    delegate(string msg) { SetStatus(msg, 55); });
+
+                SafeUiInvoke(delegate
+                {
+                    DisposeCts();
+                    SetBusy(false);
+                    _leftovers = found ?? new List<LeftoverEntry>();
+                    if (_scanResult != null)
+                    {
+                        _scanResult.Leftovers = new List<LeftoverEntry>(_leftovers);
+                    }
+                    RenderLeftoversList();
+                    UpdateReportPreviewText();
+                    SetStatus(string.Format("Поиск хвостов завершён: найдено {0}.", _leftovers.Count), 100);
+                });
+            });
+        }
+
+        private void RenderLeftoversList()
+        {
+            if (_lvLeftovers == null) return;
+            _lvLeftovers.BeginUpdate();
+            _lvLeftovers.ClearRows();
+
+            long totalBytes = 0;
+            DateTime nowUtc = DateTime.UtcNow;
+            for (int i = 0; i < _leftovers.Count; i++)
+            {
+                LeftoverEntry entry = _leftovers[i];
+                totalBytes += entry.SizeBytes;
+                int staleDays = entry.LastModifiedUtc == DateTime.MinValue
+                    ? 0
+                    : Math.Max(0, (int)(nowUtc - entry.LastModifiedUtc).TotalDays);
+
+                ListViewItem lvi = new ListViewItem(entry.FolderName);
+                lvi.SubItems.Add(entry.FullPath);
+                lvi.SubItems.Add(FormatHelper.FormatBytes(entry.SizeBytes));
+                lvi.SubItems.Add(staleDays > 0 ? (staleDays.ToString(CultureInfo.InvariantCulture) + " дн.") : "—");
+                lvi.SubItems.Add(string.Equals(entry.Confidence, "High", StringComparison.OrdinalIgnoreCase) ? "Высокая" : "Средняя");
+                lvi.SubItems.Add(entry.Note);
+                lvi.Tag = entry;
+
+                DarkRowStyle st = new DarkRowStyle();
+                if (entry.HasSavesWarning)
+                {
+                    st.StripeColor = Theme.WarnAccent;
+                    st.TagColumnIndex = 4;
+                    st.TagText = "Сейвы?";
+                    st.TagStyle = TagStyle.Warn;
+                }
+                else if (string.Equals(entry.Confidence, "High", StringComparison.OrdinalIgnoreCase))
+                {
+                    st.StripeColor = Theme.AccentBright;
+                    st.TagColumnIndex = 4;
+                    st.TagText = "Высокая";
+                    st.TagStyle = TagStyle.Safe;
+                }
+                else
+                {
+                    st.TagColumnIndex = 4;
+                    st.TagText = "Средняя";
+                    st.TagStyle = TagStyle.Info;
+                }
+                _lvLeftovers.SetRowStyle(lvi, st);
+                _lvLeftovers.Items.Add(lvi);
+            }
+            _lvLeftovers.EndUpdate();
+
+            _subTabsDisk.SetTabTitle(3, _leftovers.Count > 0
+                ? string.Format("Хвосты программ [{0}]", _leftovers.Count)
+                : "Хвосты программ");
+            _lblLeftoversSummary.Text = _leftovers.Count > 0
+                ? string.Format("Найдено потенциальных хвостов: {0} на {1}. Всегда проверяйте папку перед переносом в Корзину.",
+                    _leftovers.Count, FormatHelper.FormatBytes(totalBytes))
+                : "Осиротевшие папки (≥ 50 МБ, без изменений ≥ 30 дней) не обнаружены.";
+            UpdateLeftoversActionButtons();
+        }
+
+        private void OnOpenLeftoverFolderClick(object sender, EventArgs e)
+        {
+            if (_lvLeftovers == null || _lvLeftovers.SelectedItems.Count == 0) return;
+            LeftoverEntry entry = _lvLeftovers.SelectedItems[0].Tag as LeftoverEntry;
+            if (entry != null && !string.IsNullOrEmpty(entry.FullPath))
+            {
+                OpenPathInExplorer(entry.FullPath, false);
+            }
+        }
+
+        private void OnRecycleLeftoversClick(object sender, EventArgs e)
+        {
+            if (_isBusy || _lvLeftovers == null) return;
+            List<ListViewItem> checkedItems = _lvLeftovers.GetCheckedItems();
+            List<LeftoverEntry> selected = new List<LeftoverEntry>();
+            long totalBytes = 0;
+            bool anySaves = false;
+
+            for (int i = 0; i < checkedItems.Count; i++)
+            {
+                LeftoverEntry entry = checkedItems[i].Tag as LeftoverEntry;
+                if (entry != null)
+                {
+                    selected.Add(entry);
+                    totalBytes += entry.SizeBytes;
+                    if (entry.HasSavesWarning) anySaves = true;
+                }
+            }
+            if (selected.Count == 0) return;
+
+            if (!ShowLeftoversConfirmDialog(selected, totalBytes, anySaves))
+            {
+                return;
+            }
+
+            SetBusy(true, true);
+            ResetCts();
+            CancellationToken ct = _cts.Token;
+            SetStatus("Перемещение выбранных хвостов в Корзину...", 25);
+
+            Task.Run(delegate
+            {
+                long freed;
+                int moved;
+                List<string> errors;
+                string journalPath;
+                LeftoverHunter.MoveToRecycleBin(selected, ct, out freed, out moved, out errors, out journalPath);
+
+                SafeUiInvoke(delegate
+                {
+                    DisposeCts();
+                    SetBusy(false);
+
+                    HashSet<string> removedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < selected.Count; i++)
+                    {
+                        if (!Directory.Exists(selected[i].FullPath))
+                        {
+                            removedPaths.Add(selected[i].FullPath);
+                        }
+                    }
+                    _leftovers.RemoveAll(delegate(LeftoverEntry item) { return removedPaths.Contains(item.FullPath); });
+                    if (_scanResult != null)
+                    {
+                        _scanResult.Leftovers = new List<LeftoverEntry>(_leftovers);
+                    }
+                    RenderLeftoversList();
+                    RefreshDriveBar(GetSelectedDriveRoot(), false, 0L);
+
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine(string.Format("Перемещено в Корзину: {0} из {1} ({2}).",
+                        moved, selected.Count, FormatHelper.FormatBytes(freed)));
+                    if (!string.IsNullOrEmpty(journalPath))
+                    {
+                        sb.AppendLine("Журнал операций: " + journalPath);
+                    }
+                    if (errors != null && errors.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("Ошибки / пропуски:");
+                        for (int i = 0; i < Math.Min(8, errors.Count); i++)
+                        {
+                            sb.AppendLine("  - " + errors[i]);
+                        }
+                    }
+
+                    SetStatus(string.Format("Перенесено в Корзину: {0} папок ({1}).", moved, FormatHelper.FormatBytes(freed)), 100);
+                    DarkMessageBox.Show(this, sb.ToString(), "Перенос хвостов в Корзину", MessageBoxButtons.OK,
+                        errors != null && errors.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                });
+            });
+        }
+
+        private bool ShowLeftoversConfirmDialog(List<LeftoverEntry> selected, long totalBytes, bool anySavesWarning)
+        {
+            using (Form dlg = new Form())
+            {
+                Theme.StyleForm(dlg);
+                dlg.Text = "Перенос осиротевших папок в Корзину";
+                dlg.Size = new Size(780, 480);
+                dlg.MinimumSize = new Size(620, 380);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+
+                Panel banner = new Panel();
+                banner.Dock = DockStyle.Top;
+                banner.Height = 68;
+                banner.BackColor = anySavesWarning ? Theme.WarnSoftBg : Theme.AccentSoftBg;
+                banner.Padding = new Padding(16, 10, 14, 8);
+                Color stripe = anySavesWarning ? Theme.WarnAccent : Theme.AccentBright;
+                banner.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    Panel p = sender as Panel;
+                    if (p != null)
+                    {
+                        e.Graphics.DrawLine(Theme.PenBorderSubtle, 0, p.Height - 1, p.Width, p.Height - 1);
+                        Theme.DrawLeftStripe(e.Graphics, p.ClientRectangle, stripe, 3);
+                    }
+                };
+
+                Label lblTitle = new Label();
+                lblTitle.Dock = DockStyle.Top;
+                lblTitle.Height = 24;
+                lblTitle.Font = Theme.FontTitle;
+                lblTitle.ForeColor = anySavesWarning ? Theme.WarnText : Theme.AccentSoftText;
+                lblTitle.Text = string.Format("Выбрано папок: {0}  |  Суммарный размер: {1}",
+                    selected.Count, FormatHelper.FormatBytes(totalBytes));
+
+                Label lblSub = new Label();
+                lblSub.Dock = DockStyle.Fill;
+                lblSub.Font = Theme.FontSmall;
+                lblSub.ForeColor = Theme.TextPrimary;
+                lblSub.Text = anySavesWarning
+                    ? "ВНИМАНИЕ: среди выбранных папок есть пометка о возможных сохранениях/настройках! Папки переносятся строго в Корзину."
+                    : "Папки будут перенесены строго в Корзину Windows (без постоянного удаления).";
+
+                banner.Controls.Add(lblSub);
+                banner.Controls.Add(lblTitle);
+
+                Panel body = new Panel();
+                body.Dock = DockStyle.Fill;
+                body.BackColor = Theme.BgBase;
+                body.Padding = new Padding(12);
+
+                DarkTextBox txt = new DarkTextBox();
+                txt.Dock = DockStyle.Fill;
+                txt.Multiline = true;
+                txt.ReadOnly = true;
+                txt.ScrollBars = ScrollBars.Both;
+                txt.WordWrap = false;
+                txt.TextBoxFont = Theme.FontMono;
+
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < selected.Count; i++)
+                {
+                    LeftoverEntry item = selected[i];
+                    sb.AppendLine(string.Format("{0}. {1} ({2})", i + 1, item.FullPath, FormatHelper.FormatBytes(item.SizeBytes)));
+                    if (item.HasSavesWarning)
+                    {
+                        sb.AppendLine("   [!] " + item.Note);
+                    }
+                }
+                txt.Text = sb.ToString();
+                txt.SelectTop();
+                body.Controls.Add(txt);
+
+                Panel footer = new Panel();
+                footer.Dock = DockStyle.Bottom;
+                footer.Height = 60;
+                footer.BackColor = Theme.BgSurface;
+                footer.Padding = new Padding(12, 10, 12, 10);
+
+                DarkButton btnCancel = new DarkButton("Отмена", ButtonVariant.Ghost, 104, 38);
+                btnCancel.Dock = DockStyle.Right;
+                btnCancel.DialogResult = DialogResult.Cancel;
+
+                Panel sp = new Panel();
+                sp.Dock = DockStyle.Right;
+                sp.Width = 10;
+
+                DarkSlideToConfirm slide = new DarkSlideToConfirm("Потяните вправо, чтобы перенести в Корзину");
+                slide.Dock = DockStyle.Fill;
+                slide.Confirmed += delegate
+                {
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+
+                footer.Controls.Add(slide);
+                footer.Controls.Add(sp);
+                footer.Controls.Add(btnCancel);
+
+                dlg.AcceptButton = null;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.Add(body);
+                dlg.Controls.Add(banner);
+                dlg.Controls.Add(footer);
+                return dlg.ShowDialog(this) == DialogResult.OK;
             }
         }
 

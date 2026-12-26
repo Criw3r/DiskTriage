@@ -21,6 +21,7 @@ namespace DiskTriage
         private DuplicateScanResult _dupScanResult;
         private List<InstalledProgramEntry> _allPrograms = new List<InstalledProgramEntry>();
         private List<DetectedAppEntry> _detectedApps = new List<DetectedAppEntry>();
+        private List<LeftoverEntry> _leftovers = new List<LeftoverEntry>();
         private DriveUsageInfo _initialDriveUsage;
         private DriveUsageInfo _currentDriveUsage;
         private CancellationTokenSource _cts;
@@ -69,9 +70,15 @@ namespace DiskTriage
         private Panel _viewTopFolders;
         private Panel _viewLargeFiles;
         private Panel _viewPrograms;
+        private Panel _viewLeftovers;
         private DarkListView _lvTopFolders;
         private DarkListView _lvLargeFiles;
         private DarkListView _lvPrograms;
+        private DarkListView _lvLeftovers;
+        private DarkButton _btnScanLeftovers;
+        private DarkButton _btnOpenLeftoverFolder;
+        private DarkButton _btnRecycleLeftovers;
+        private Label _lblLeftoversSummary;
         private DarkComboBox _cmbAppKindFilter;
         private DarkTextBox _txtProgramSearch;
         private DarkButton _btnScanApps;
@@ -93,6 +100,7 @@ namespace DiskTriage
         private DarkButton _btnOpenCleanupPath;
         private DarkButton _btnDryRun;
         private DarkButton _btnCleanSelected;
+        private DarkButton _btnLockedFiles;
         private DarkComboBox _cmbCleanupProfile;
         private DarkComboBox _cmbCleanupSource;
         private DarkTextBox _txtCleanupSearch;
@@ -126,6 +134,8 @@ namespace DiskTriage
         private DarkButton _btnSecSelectAlertWarn;
         private DarkButton _btnSecUnselectAll;
         private DarkButton _btnSecOpenPath;
+        private DarkButton _btnSecQuarantine;
+        private DarkButton _btnSecUnlocker;
         private DarkButton _btnSecRemediate;
         private DarkButton _btnSecTrust;
         private DarkButton _btnSecUntrust;
@@ -536,8 +546,20 @@ namespace DiskTriage
 
             _lvTopFolders.ClearRows();
             _lvLargeFiles.ClearRows();
+            _leftovers.Clear();
+            if (_lvLeftovers != null) _lvLeftovers.ClearRows();
             _subTabsDisk.SetTabTitle(0, "Тяжёлые папки");
             _subTabsDisk.SetTabTitle(1, "Крупные файлы");
+            _subTabsDisk.SetTabTitle(3, "Хвосты программ");
+            if (_lblLeftoversSummary != null)
+            {
+                _lblLeftoversSummary.Text = "Нажмите «Найти хвосты» для поиска осиротевших папок удалённых программ (≥ 50 МБ, не менялись ≥ 30 дней).";
+            }
+            if (_btnLockedFiles != null)
+            {
+                _btnLockedFiles.Visible = false;
+                _btnLockedFiles.Text = "Заблокированные (0)…";
+            }
 
             _lvCleanup.ClearRows();
             _navBar.SetTabBadge(1, "", TagStyle.Neutral);
@@ -576,6 +598,8 @@ namespace DiskTriage
             _btnDupRecycle.Enabled = hasDups;
 
             UpdateSecurityActionButtons();
+            UpdateLeftoversActionButtons();
+            RefreshQuarantineButtonCount();
         }
 
         private void UpdateOptionalToolsState()
