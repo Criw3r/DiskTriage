@@ -1290,7 +1290,23 @@ namespace DiskTriage
             SaveTextBackup("service-disable",
                 string.Format("# Service Disable Backup\r\nService={0}\r\nPreviousStart={1}\r\n", svcName, finding.RemediationSubTarget));
 
-            // 1. Останавливаем службу через ServiceController
+            // 1. Сначала отключаем автозапуск (Start = disabled), чтобы триггер Service Recovery не перезапустил службу!
+            string scOut;
+            int code = SystemInspectors.RunProcessCapture("sc.exe", "config \"" + svcName + "\" start= disabled", 15000, ct, out scOut);
+            if (code == -3 || ct.IsCancellationRequested)
+            {
+                res.Success = false;
+                res.Message = "Отменено пользователем.";
+                return;
+            }
+            if (code != 0)
+            {
+                res.Success = false;
+                res.Message = string.Format("Не удалось отключить службу «{0}» (код {1}): {2}", svcName, code, TrimText(scOut, 150));
+                return;
+            }
+
+            // 2. Только после перевода в disabled останавливаем службу через ServiceController
             try
             {
                 using (ServiceController sc = new ServiceController(svcName))
@@ -1306,24 +1322,8 @@ namespace DiskTriage
             {
             }
 
-            // 2. Отключаем автозапуск (Start = disabled, обратимо)
-            string scOut;
-            int code = SystemInspectors.RunProcessCapture("sc.exe", "config \"" + svcName + "\" start= disabled", 15000, ct, out scOut);
-            if (code == 0)
-            {
-                res.Success = true;
-                res.Message = string.Format("Служба «{0}» остановлена и отключена (start=disabled).", svcName);
-            }
-            else if (code == -3 || ct.IsCancellationRequested)
-            {
-                res.Success = false;
-                res.Message = "Отменено пользователем.";
-            }
-            else
-            {
-                res.Success = false;
-                res.Message = string.Format("Не удалось отключить службу «{0}» (код {1}): {2}", svcName, code, TrimText(scOut, 150));
-            }
+            res.Success = true;
+            res.Message = string.Format("Служба «{0}» отключена (start=disabled) и остановлена.", svcName);
         }
 
         private static void RemediateBrowserForceExtension(SecurityFinding finding, SecurityRemediationItemResult res)

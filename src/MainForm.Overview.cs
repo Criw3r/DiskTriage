@@ -57,34 +57,44 @@ namespace DiskTriage
             subHeader.Padding = new Padding(0, 10, 0, 4);
 
             _subTabsDisk = new DarkSubTabBar();
-            _subTabsDisk.Dock = DockStyle.Left;
-            _subTabsDisk.Width = 600;
+            _subTabsDisk.Dock = DockStyle.Fill;
             _subTabsDisk.AddTab("folders", "Тяжёлые папки");
             _subTabsDisk.AddTab("files", "Крупные файлы");
-            _subTabsDisk.AddTab("programs", "Игры и программы");
-            _subTabsDisk.AddTab("leftovers", "Хвосты программ");
+            _subTabsDisk.AddTab("programs", "Игры и ПО");
+            _subTabsDisk.AddTab("leftovers", "Хвосты");
+            _subTabsDisk.AddTab("treemap", "Карта диска");
             _subTabsDisk.SelectedIndexChanged += delegate { SwitchDiskSubView(_subTabsDisk.SelectedIndex); };
 
             _pnlDiskActions = new Panel();
             _pnlDiskActions.Dock = DockStyle.Right;
-            _pnlDiskActions.Width = 376;
+            _pnlDiskActions.Width = 408;
             _pnlDiskActions.BackColor = Theme.BgBase;
 
-            _btnWinDirStat = new DarkButton("WinDirStat (tools\\)", ButtonVariant.Ghost, 184, 28);
+            _btnDiskInsights = new DarkButton("Аналитика / Diff…", ButtonVariant.Secondary, 150, 28);
+            _btnDiskInsights.Dock = DockStyle.Right;
+            _btnDiskInsights.Click += OnOpenDiskInsightsClick;
+
+            Panel spDisk0 = new Panel();
+            spDisk0.Dock = DockStyle.Right;
+            spDisk0.Width = 6;
+
+            _btnWinDirStat = new DarkButton("WinDirStat", ButtonVariant.Ghost, 124, 28);
             _btnWinDirStat.Dock = DockStyle.Right;
             _btnWinDirStat.Click += OnLaunchWinDirStatClick;
 
             Panel spDisk = new Panel();
             spDisk.Dock = DockStyle.Right;
-            spDisk.Width = 8;
+            spDisk.Width = 6;
 
-            _btnOpenDiskItem = new DarkButton("Открыть в Проводнике", ButtonVariant.Secondary, 174, 28);
+            _btnOpenDiskItem = new DarkButton("В Проводнике", ButtonVariant.Secondary, 116, 28);
             _btnOpenDiskItem.Dock = DockStyle.Right;
             _btnOpenDiskItem.Click += OnOpenSelectedDiskItemClick;
 
             _pnlDiskActions.Controls.Add(_btnOpenDiskItem);
             _pnlDiskActions.Controls.Add(spDisk);
             _pnlDiskActions.Controls.Add(_btnWinDirStat);
+            _pnlDiskActions.Controls.Add(spDisk0);
+            _pnlDiskActions.Controls.Add(_btnDiskInsights);
 
             subHeader.Controls.Add(_subTabsDisk);
             subHeader.Controls.Add(_pnlDiskActions);
@@ -107,10 +117,7 @@ namespace DiskTriage
             _lvTopFolders.Columns.Add("Файлов", 95, HorizontalAlignment.Right);
             _lvTopFolders.FillColumnIndex = 1;
             _lvTopFolders.PercentBarColumnIndex = 3;
-            _lvTopFolders.ContextMenuStrip = BuildPathContextMenu(delegate
-            {
-                return _lvTopFolders.SelectedItems.Count > 0 ? _lvTopFolders.SelectedItems[0].SubItems[1].Text : null;
-            }, false);
+            _lvTopFolders.ContextMenuStrip = BuildTopFoldersContextMenu();
             _lvTopFolders.DoubleClick += delegate
             {
                 if (_lvTopFolders.SelectedItems.Count > 0)
@@ -150,10 +157,27 @@ namespace DiskTriage
             // View D: Orphaned Leftovers (LeftoverHunter)
             BuildLeftoversSubView();
 
+            // View E: Interactive Squarified Treemap
+            _viewTreemap = new Panel();
+            _viewTreemap.Dock = DockStyle.Fill;
+            _viewTreemap.BackColor = Theme.BgBase;
+
+            _treemapControl = new DarkTreemapControl();
+            _treemapControl.Dock = DockStyle.Fill;
+            _treemapControl.OpenPathRequested += delegate(string path)
+            {
+                if (!string.IsNullOrEmpty(path))
+                {
+                    OpenPathInExplorer(path, File.Exists(path));
+                }
+            };
+            _viewTreemap.Controls.Add(_treemapControl);
+
             _pnlDiskViewHost.Controls.Add(_viewTopFolders);
             _pnlDiskViewHost.Controls.Add(_viewLargeFiles);
             _pnlDiskViewHost.Controls.Add(_viewPrograms);
             _pnlDiskViewHost.Controls.Add(_viewLeftovers);
+            _pnlDiskViewHost.Controls.Add(_viewTreemap);
 
             // Row 4: Telemetry strip
             Panel statsBar = new Panel();
@@ -276,6 +300,10 @@ namespace DiskTriage
             _btnAppRemoveShortcuts.Location = new Point(564, 56);
             _btnAppRemoveShortcuts.Click += OnRemoveAppShortcutsClick;
 
+            _btnAppCompress = new DarkButton("Сжать (LZX)…", ButtonVariant.Secondary, 126, 28);
+            _btnAppCompress.Location = new Point(728, 56);
+            _btnAppCompress.Click += OnCompressAppFolderClick;
+
             _pnlAppActionCard.Controls.Add(_lblAppCardTitle);
             _pnlAppActionCard.Controls.Add(_lblAppCardPath);
             _pnlAppActionCard.Controls.Add(_btnAppInspectFiles);
@@ -283,6 +311,7 @@ namespace DiskTriage
             _pnlAppActionCard.Controls.Add(_btnAppStandardUninstall);
             _pnlAppActionCard.Controls.Add(_btnAppRemoveFolder);
             _pnlAppActionCard.Controls.Add(_btnAppRemoveShortcuts);
+            _pnlAppActionCard.Controls.Add(_btnAppCompress);
 
             // ListView
             _lvPrograms = new DarkListView();
@@ -327,6 +356,9 @@ namespace DiskTriage
             ToolStripMenuItem miShortcuts = new ToolStripMenuItem("Убрать ярлыки");
             miShortcuts.Click += OnRemoveAppShortcutsClick;
 
+            ToolStripMenuItem miCompress = new ToolStripMenuItem("Сжать (LZX)…");
+            miCompress.Click += OnCompressAppFolderClick;
+
             ToolStripMenuItem miCopyPath = new ToolStripMenuItem("Копировать путь");
             miCopyPath.Click += delegate
             {
@@ -339,6 +371,7 @@ namespace DiskTriage
 
             cms.Items.Add(miFiles);
             cms.Items.Add(miOpen);
+            cms.Items.Add(miCompress);
             cms.Items.Add(new ToolStripSeparator());
             cms.Items.Add(miStdUninst);
             cms.Items.Add(miRemoveFolder);
@@ -353,6 +386,7 @@ namespace DiskTriage
                 bool hasPath = hasApp && !string.IsNullOrEmpty(app.InstallPath) && NativeWin32.IsDirectorySafe(app.InstallPath);
                 miFiles.Enabled = hasPath;
                 miOpen.Enabled = hasPath;
+                miCompress.Enabled = hasPath;
                 miStdUninst.Enabled = hasApp && app.HasStandardUninstaller;
                 miRemoveFolder.Enabled = hasApp && app.CanSafeRemoveFolder;
                 miShortcuts.Enabled = hasApp && app.RelatedShortcuts != null && app.RelatedShortcuts.Count > 0;
@@ -362,13 +396,48 @@ namespace DiskTriage
             return cms;
         }
 
+        private ContextMenuStrip BuildTopFoldersContextMenu()
+        {
+            ContextMenuStrip menu = BuildPathContextMenu(delegate
+            {
+                return _lvTopFolders.SelectedItems.Count > 0 ? _lvTopFolders.SelectedItems[0].SubItems[1].Text : null;
+            }, false);
+
+            ToolStripMenuItem miCompress = new ToolStripMenuItem("Сжать (LZX)…");
+            miCompress.Click += delegate
+            {
+                if (_isBusy || _lvTopFolders.SelectedItems.Count == 0) return;
+                string folderPath = _lvTopFolders.SelectedItems[0].SubItems[1].Text;
+                OpenFolderCompressDialog(folderPath);
+            };
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(miCompress);
+
+            menu.Opening += delegate
+            {
+                bool ok = !_isBusy && _lvTopFolders.SelectedItems.Count > 0;
+                if (ok)
+                {
+                    string fp = _lvTopFolders.SelectedItems[0].SubItems[1].Text;
+                    ok = !string.IsNullOrEmpty(fp) && NativeWin32.IsDirectorySafe(fp);
+                }
+                miCompress.Enabled = ok;
+            };
+            return menu;
+        }
+
         private void SwitchDiskSubView(int idx)
         {
             _viewTopFolders.Visible = (idx == 0);
             _viewLargeFiles.Visible = (idx == 1);
             _viewPrograms.Visible = (idx == 2);
             _viewLeftovers.Visible = (idx == 3);
-            _pnlDiskActions.Visible = (idx == 0 || idx == 1);
+            if (_viewTreemap != null) _viewTreemap.Visible = (idx == 4);
+
+            bool showFileActions = (idx == 0 || idx == 1);
+            _btnOpenDiskItem.Visible = showFileActions;
+            _btnWinDirStat.Visible = showFileActions;
+            _pnlDiskActions.Width = showFileActions ? 392 : 140;
 
             if (idx == 0)
             {
@@ -385,10 +454,14 @@ namespace DiskTriage
                 _viewPrograms.BringToFront();
                 _lvPrograms.AdjustFillColumn();
             }
-            else
+            else if (idx == 3)
             {
                 _viewLeftovers.BringToFront();
                 _lvLeftovers.AdjustFillColumn();
+            }
+            else if (_viewTreemap != null)
+            {
+                _viewTreemap.BringToFront();
             }
         }
 
@@ -571,8 +644,8 @@ namespace DiskTriage
             _lvLeftovers.EndUpdate();
 
             _subTabsDisk.SetTabTitle(3, _leftovers.Count > 0
-                ? string.Format("Хвосты программ [{0}]", _leftovers.Count)
-                : "Хвосты программ");
+                ? string.Format("Хвосты [{0}]", _leftovers.Count)
+                : "Хвосты");
             _lblLeftoversSummary.Text = _leftovers.Count > 0
                 ? string.Format("Найдено потенциальных хвостов: {0} на {1}. Всегда проверяйте папку перед переносом в Корзину.",
                     _leftovers.Count, FormatHelper.FormatBytes(totalBytes))
@@ -810,9 +883,10 @@ namespace DiskTriage
                 null,
                 sys.RecycleBinBytes > 1024L * 1024 * 1024 ? (Color?)Theme.AccentBright : null);
 
+            string mftTag = scan.UsedMftScanner ? " (MFT)" : "";
             string stats = string.Format(
-                "Время: {0:N1} с  |  Файлов: {1:N0}  |  Папок: {2:N0}  |  Ссылок: {3}  |  Облако: {4}  |  Нет доступа: {5}  |  VSS: {6}",
-                scan.DurationSeconds, scan.TotalFilesScanned, scan.TotalDirsScanned,
+                "Время: {0:N1} с{1}  |  Файлов: {2:N0}  |  Папок: {3:N0}  |  Ссылок: {4}  |  Облако: {5}  |  Нет доступа: {6}  |  VSS: {7}",
+                scan.DurationSeconds, mftTag, scan.TotalFilesScanned, scan.TotalDirsScanned,
                 scan.SkippedReparsePoints, scan.SkippedCloudFiles, scan.AccessDeniedCount, sys.VssDetails);
             if (scan.UnaccountedSystemBytes > 5L * 1024 * 1024 * 1024)
             {
@@ -858,6 +932,11 @@ namespace DiskTriage
             }
             _lvLargeFiles.EndUpdate();
             _subTabsDisk.SetTabTitle(1, string.Format("Крупные файлы [{0}]", scan.TopLargeFiles.Count));
+
+            if (_treemapControl != null)
+            {
+                _treemapControl.SetRoot(scan.TreemapRoot);
+            }
 
             RenderProgramsList();
         }
@@ -1009,7 +1088,7 @@ namespace DiskTriage
             }
 
             _lvPrograms.EndUpdate();
-            _subTabsDisk.SetTabTitle(2, string.Format("Игры и программы [{0}]", _detectedApps.Count));
+            _subTabsDisk.SetTabTitle(2, string.Format("Игры и ПО [{0}]", _detectedApps.Count));
 
             if (shown == 0)
             {
@@ -1048,6 +1127,7 @@ namespace DiskTriage
                 _btnAppRemoveFolder.Enabled = false;
                 _btnAppRemoveShortcuts.Enabled = false;
                 _btnAppRemoveShortcuts.Text = "Убрать ярлыки";
+                if (_btnAppCompress != null) _btnAppCompress.Enabled = false;
                 if (_appToolTip != null) _appToolTip.SetToolTip(_btnAppRemoveFolder, "");
                 return;
             }
@@ -1079,6 +1159,7 @@ namespace DiskTriage
             _btnAppRemoveFolder.Enabled = !_isBusy && app.CanSafeRemoveFolder;
             _btnAppRemoveShortcuts.Enabled = !_isBusy && lnkCount > 0;
             _btnAppRemoveShortcuts.Text = lnkCount > 0 ? string.Format("Убрать ярлыки ({0})", lnkCount) : "Убрать ярлыки";
+            if (_btnAppCompress != null) _btnAppCompress.Enabled = hasDir;
 
             if (_appToolTip != null)
             {
@@ -1682,6 +1763,45 @@ namespace DiskTriage
             if (errors.Count > 0) msg += "\r\nОшибок: " + errors.Count;
             SetStatus(msg, 100);
             DarkMessageBox.Show(this, msg, "DiskTriage — Ярлыки", MessageBoxButtons.OK, errors.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+
+        private void OnOpenDiskInsightsClick(object sender, EventArgs e)
+        {
+            if (_isBusy) return;
+            string driveRoot = GetSelectedDriveRoot();
+            using (DiskInsightsDialog dlg = new DiskInsightsDialog(_scanResult, driveRoot))
+            {
+                dlg.ShowDialog(this);
+                if (dlg.Changed)
+                {
+                    RefreshDriveBar(driveRoot, false);
+                }
+            }
+        }
+
+        private void OnCompressAppFolderClick(object sender, EventArgs e)
+        {
+            if (_isBusy) return;
+            DetectedAppEntry app = GetSelectedDetectedApp();
+            if (app == null || string.IsNullOrEmpty(app.InstallPath)) return;
+            OpenFolderCompressDialog(app.InstallPath);
+        }
+
+        private void OpenFolderCompressDialog(string folderPath)
+        {
+            if (string.IsNullOrEmpty(folderPath) || !NativeWin32.IsDirectorySafe(folderPath))
+            {
+                DarkMessageBox.Show(this, "Папка не найдена на диске.", "Сжатие папки (LZX)", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            using (FolderCompressDialog dlg = new FolderCompressDialog(folderPath))
+            {
+                dlg.ShowDialog(this);
+                if (dlg.Changed)
+                {
+                    RefreshDriveBar(GetSelectedDriveRoot(), false);
+                }
+            }
         }
 
         private void OnLaunchWinDirStatClick(object sender, EventArgs e)

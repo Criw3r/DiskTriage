@@ -66,11 +66,14 @@ namespace DiskTriage
         private Panel _pnlDiskActions;
         private DarkButton _btnOpenDiskItem;
         private DarkButton _btnWinDirStat;
+        private DarkButton _btnDiskInsights;
         private Panel _pnlDiskViewHost;
         private Panel _viewTopFolders;
         private Panel _viewLargeFiles;
         private Panel _viewPrograms;
         private Panel _viewLeftovers;
+        private Panel _viewTreemap;
+        private DarkTreemapControl _treemapControl;
         private DarkListView _lvTopFolders;
         private DarkListView _lvLargeFiles;
         private DarkListView _lvPrograms;
@@ -90,6 +93,7 @@ namespace DiskTriage
         private DarkButton _btnAppStandardUninstall;
         private DarkButton _btnAppRemoveFolder;
         private DarkButton _btnAppRemoveShortcuts;
+        private DarkButton _btnAppCompress;
         private ToolTip _appToolTip;
         private Label _lblScanStats;
 
@@ -123,6 +127,7 @@ namespace DiskTriage
         private DarkButton _btnDupSelectCopies;
         private DarkButton _btnDupUnselect;
         private DarkButton _btnDupOpen;
+        private DarkButton _btnDupHardlink;
         private DarkButton _btnDupRecycle;
         private DarkListView _lvDuplicates;
         private DarkTextBox _txtDupSelectedInfo;
@@ -140,6 +145,7 @@ namespace DiskTriage
         private DarkButton _btnSecTrust;
         private DarkButton _btnSecUntrust;
         private DarkButton _btnSecRestoreExcl;
+        private DarkButton _btnSecReputation;
         private DarkToggleSwitch _chkSecShowTrusted;
         private Label _lblSecSelectedCount;
         private DarkBadgeLabel _badgeSecurityVerdict;
@@ -548,9 +554,11 @@ namespace DiskTriage
             _lvLargeFiles.ClearRows();
             _leftovers.Clear();
             if (_lvLeftovers != null) _lvLeftovers.ClearRows();
+            if (_treemapControl != null) _treemapControl.SetRoot(null);
             _subTabsDisk.SetTabTitle(0, "Тяжёлые папки");
             _subTabsDisk.SetTabTitle(1, "Крупные файлы");
-            _subTabsDisk.SetTabTitle(3, "Хвосты программ");
+            _subTabsDisk.SetTabTitle(3, "Хвосты");
+            _subTabsDisk.SetTabTitle(4, "Карта диска");
             if (_lblLeftoversSummary != null)
             {
                 _lblLeftoversSummary.Text = "Нажмите «Найти хвосты» для поиска осиротевших папок удалённых программ (≥ 50 МБ, не менялись ≥ 30 дней).";
@@ -595,7 +603,9 @@ namespace DiskTriage
             _btnDupSelectCopies.Enabled = hasDups;
             _btnDupUnselect.Enabled = hasDups;
             _btnDupOpen.Enabled = hasDups;
+            if (_btnDupHardlink != null) _btnDupHardlink.Enabled = hasDups;
             _btnDupRecycle.Enabled = hasDups;
+            if (_btnDiskInsights != null) _btnDiskInsights.Enabled = !_isBusy;
 
             UpdateSecurityActionButtons();
             UpdateLeftoversActionButtons();
@@ -606,7 +616,7 @@ namespace DiskTriage
         {
             string wds = SecurityTriage.FindWinDirStatPath();
             _btnWinDirStat.Enabled = !_isBusy && !string.IsNullOrEmpty(wds);
-            _btnWinDirStat.Text = string.IsNullOrEmpty(wds) ? "WinDirStat (нет в tools\\)" : "WinDirStat (tools\\)";
+            _btnWinDirStat.Text = string.IsNullOrEmpty(wds) ? "WinDirStat (нет)" : "WinDirStat";
 
             string hh = SecurityTriage.FindHollowsHunterPath();
             _btnHollowsHunter.Enabled = !_isBusy && !string.IsNullOrEmpty(hh);
@@ -680,7 +690,9 @@ namespace DiskTriage
             _btnExpressTriage.Enabled = !busy;
             _btnDefenderQuickScan.Enabled = !busy;
             if (_btnSecRestoreExcl != null) _btnSecRestoreExcl.Enabled = !busy;
+            if (_btnSecReputation != null) _btnSecReputation.Enabled = !busy;
             if (_chkSecShowTrusted != null) _chkSecShowTrusted.Enabled = !busy;
+            if (_btnDiskInsights != null) _btnDiskInsights.Enabled = !busy;
             _btnGenerateOpenReport.Enabled = !busy;
             _btnSaveReportAs.Enabled = !busy;
             if (_btnScanApps != null) _btnScanApps.Enabled = !busy;
@@ -698,6 +710,7 @@ namespace DiskTriage
                 _btnDupSelectCopies.Enabled = false;
                 _btnDupUnselect.Enabled = false;
                 _btnDupOpen.Enabled = false;
+                if (_btnDupHardlink != null) _btnDupHardlink.Enabled = false;
                 _btnDupRecycle.Enabled = false;
                 _btnWinDirStat.Enabled = false;
                 _btnHollowsHunter.Enabled = false;
@@ -882,9 +895,10 @@ namespace DiskTriage
                     UpdateReportPreviewText();
                     RefreshDriveBar(driveRoot, false);
 
+                    string mftTag = (scan != null && scan.UsedMftScanner) ? " (MFT)" : "";
                     string doneMsg = scan.Cancelled
                         ? "Аудит остановлен пользователем (показаны частичные данные)."
-                        : string.Format("Аудит завершён за {0:N1} с. Перейдите во вкладку «Очистка» для выбора категорий.", scan.DurationSeconds);
+                        : string.Format("Аудит завершён за {0:N1} с{1}. Перейдите во вкладку «Очистка» для выбора категорий.", scan.DurationSeconds, mftTag);
                     SetStatus(doneMsg, 100);
                 });
             });
@@ -1145,8 +1159,10 @@ namespace DiskTriage
                                 }
                             }
                         }
+                        string mftTag = (scan != null && scan.UsedMftScanner) ? " (MFT)" : "";
                         SetStatus(string.Format(
-                            "Полный осмотр завершён: кэши {0}, дубликаты {1}, находок безопасности: {2} — автоудаление отключено.",
+                            "Полный осмотр завершён{0}: кэши {1}, дубликаты {2}, находок безопасности: {3} — автоудаление отключено.",
+                            mftTag,
                             FormatHelper.FormatBytes(cacheBytes),
                             FormatHelper.FormatBytes(dupBytes),
                             secFindings), 100);

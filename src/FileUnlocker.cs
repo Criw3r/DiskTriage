@@ -354,11 +354,12 @@ namespace DiskTriage
                 string normWin = winDir.TrimEnd('\\') + "\\";
                 if (clean.StartsWith(normWin, StringComparison.OrdinalIgnoreCase))
                 {
-                    string lower = clean.ToLowerInvariant();
-                    // Allow temp/logs/downloaded caches inside Windows only if not in System32/SysWOW64/WinSxS/etc. (Red-Zone handles those too)
-                    if (lower.IndexOf("\\windows\\temp\\", StringComparison.Ordinal) < 0 &&
-                        lower.IndexOf("\\windows\\logs\\", StringComparison.Ordinal) < 0 &&
-                        lower.IndexOf("\\windows\\minidump\\", StringComparison.Ordinal) < 0)
+                    // Безусловный иммунитет только для защищённых системных каталогов ОС;
+                    // нестандартные подпапки вроде C:\Windows\Debug\ или C:\Windows\Branding\ требуют валидной подписи Microsoft.
+                    if (clean.StartsWith(normWin + "System32\\", StringComparison.OrdinalIgnoreCase) ||
+                        clean.StartsWith(normWin + "SysWOW64\\", StringComparison.OrdinalIgnoreCase) ||
+                        clean.StartsWith(normWin + "WinSxS\\", StringComparison.OrdinalIgnoreCase) ||
+                        clean.StartsWith(normWin + "Boot\\", StringComparison.OrdinalIgnoreCase))
                     {
                         return true;
                     }
@@ -371,10 +372,9 @@ namespace DiskTriage
                 if (NativeWin32.HasValidAuthenticodeSignature(clean, out publisher))
                 {
                     if (!string.IsNullOrEmpty(publisher) &&
-                        (publisher.IndexOf("Microsoft Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                         string.Equals(publisher.Trim(), "Microsoft Corporation", StringComparison.OrdinalIgnoreCase)))
+                        publisher.IndexOf("Microsoft", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        // Microsoft-signed binary inside Windows or Program Files is protected
+                        // Подписанный Microsoft бинарник внутри Windows или Program Files защищён
                         string lower = clean.ToLowerInvariant();
                         if (lower.IndexOf(":\\windows\\", StringComparison.Ordinal) >= 0 ||
                             lower.IndexOf(":\\program files", StringComparison.Ordinal) >= 0)

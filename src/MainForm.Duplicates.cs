@@ -93,16 +93,25 @@ namespace DiskTriage
             _lblDupSummary.AutoEllipsis = true;
             _lblDupSummary.Text = "Выберите область и нажмите «Найти дубликаты». Хардлинки, OneDrive и системные файлы пропускаются.";
 
-            _btnDupRecycle = new DarkButton("В Корзину (выбранные)", ButtonVariant.Caution, 172, 28);
+            _btnDupRecycle = new DarkButton("В Корзину (выбр.)", ButtonVariant.Caution, 142, 28);
             _btnDupRecycle.Dock = DockStyle.Right;
             _btnDupRecycle.Enabled = false;
             _btnDupRecycle.Click += OnDupMoveToRecycleClick;
+
+            Panel spD0 = new Panel();
+            spD0.Dock = DockStyle.Right;
+            spD0.Width = 6;
+
+            _btnDupHardlink = new DarkButton("Связать (Hardlink)", ButtonVariant.Secondary, 146, 28);
+            _btnDupHardlink.Dock = DockStyle.Right;
+            _btnDupHardlink.Enabled = false;
+            _btnDupHardlink.Click += OnDupHardlinkClick;
 
             Panel spD1 = new Panel();
             spD1.Dock = DockStyle.Right;
             spD1.Width = 6;
 
-            _btnDupOpen = new DarkButton("Открыть в Проводнике", ButtonVariant.Secondary, 162, 28);
+            _btnDupOpen = new DarkButton("В Проводнике", ButtonVariant.Secondary, 118, 28);
             _btnDupOpen.Dock = DockStyle.Right;
             _btnDupOpen.Enabled = false;
             _btnDupOpen.Click += OnDupOpenSelectedClick;
@@ -111,7 +120,7 @@ namespace DiskTriage
             spD2.Dock = DockStyle.Right;
             spD2.Width = 6;
 
-            _btnDupUnselect = new DarkButton("Снять все", ButtonVariant.Ghost, 88, 28);
+            _btnDupUnselect = new DarkButton("Снять все", ButtonVariant.Ghost, 84, 28);
             _btnDupUnselect.Dock = DockStyle.Right;
             _btnDupUnselect.Enabled = false;
             _btnDupUnselect.Click += delegate { SetAllDuplicatesChecked(false); };
@@ -120,7 +129,7 @@ namespace DiskTriage
             spD3.Dock = DockStyle.Right;
             spD3.Width = 6;
 
-            _btnDupSelectCopies = new DarkButton("Отметить копии", ButtonVariant.Secondary, 130, 28);
+            _btnDupSelectCopies = new DarkButton("Отметить копии", ButtonVariant.Secondary, 124, 28);
             _btnDupSelectCopies.Dock = DockStyle.Right;
             _btnDupSelectCopies.Enabled = false;
             _btnDupSelectCopies.Click += delegate { SelectDuplicateCopiesKeepOriginals(); };
@@ -132,6 +141,8 @@ namespace DiskTriage
             actionRow.Controls.Add(spD2);
             actionRow.Controls.Add(_btnDupOpen);
             actionRow.Controls.Add(spD1);
+            actionRow.Controls.Add(_btnDupHardlink);
+            actionRow.Controls.Add(spD0);
             actionRow.Controls.Add(_btnDupRecycle);
 
             // Row 3: Duplicates table
@@ -748,6 +759,290 @@ namespace DiskTriage
                 dlg.Controls.Add(footer);
                 return dlg.ShowDialog(this) == DialogResult.OK;
             }
+        }
+
+        private void OnDupHardlinkClick(object sender, EventArgs e)
+        {
+            if (_isBusy || _dupScanResult == null) return;
+
+            List<string> selectedPaths = new List<string>();
+            HashSet<int> groupIdsWithSelection = new HashSet<int>();
+            long totalBytes = 0;
+
+            for (int i = 0; i < _lvDuplicates.Items.Count; i++)
+            {
+                if (!_lvDuplicates.GetItemChecked(_lvDuplicates.Items[i])) continue;
+                DuplicateFileEntry entry = _lvDuplicates.Items[i].Tag as DuplicateFileEntry;
+                if (entry != null && !string.IsNullOrEmpty(entry.Path))
+                {
+                    entry.IsSelectedForRecycle = true;
+                    selectedPaths.Add(entry.Path);
+                    groupIdsWithSelection.Add(entry.GroupId);
+                    totalBytes += entry.SizeBytes;
+                }
+            }
+
+            if (selectedPaths.Count == 0)
+            {
+                DarkMessageBox.Show(this, "Не выбрано ни одной копии. Нажмите «Отметить копии» или отметьте файлы вручную.", "Hardlink-дедупликация", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            List<DuplicateGroup> targetGroups = new List<DuplicateGroup>();
+            for (int g = 0; g < _dupScanResult.Groups.Count; g++)
+            {
+                DuplicateGroup grp = _dupScanResult.Groups[g];
+                if (groupIdsWithSelection.Contains(grp.GroupId))
+                {
+                    targetGroups.Add(grp);
+                }
+            }
+            if (targetGroups.Count == 0) return;
+
+            if (!ShowDuplicateHardlinkConfirmDialog(selectedPaths, totalBytes))
+            {
+                return;
+            }
+
+            SetBusy(true, true);
+            ResetCts();
+            CancellationToken ct = _cts.Token;
+            DuplicateScanResult currentResult = _dupScanResult;
+            SetStatus("Связывание выбранных дубликатов жёсткими ссылками NTFS...", 20);
+
+            Task.Run(delegate
+            {
+                HardlinkDedupeResult hlRes;
+                string journalPath = "";
+                using (CleanJournalWriter journal = new CleanJournalWriter(null))
+                {
+                    hlRes = HardlinkDeduplicator.DeduplicateSelected(targetGroups, ct, journal);
+                    journalPath = journal.FilePath;
+                }
+
+                SafeUiInvoke(delegate
+                {
+                    DisposeCts();
+                    SetBusy(false);
+
+                    if (hlRes.LinkedCount > 0)
+                    {
+                        List<DuplicateGroup> remainingGroups = new List<DuplicateGroup>();
+                        long newWasted = 0;
+                        long newCopies = 0;
+
+                        for (int g = 0; g < currentResult.Groups.Count; g++)
+                        {
+                            DuplicateGroup grp = currentResult.Groups[g];
+                            if (grp.Files == null || grp.Files.Count < 2) continue;
+
+                            DuplicateFileEntry orig = null;
+                            for (int f = 0; f < grp.Files.Count; f++)
+                            {
+                                if (grp.Files[f].IsRecommendedOriginal)
+                                {
+                                    orig = grp.Files[f];
+                                    break;
+                                }
+                            }
+                            if (orig == null) orig = grp.Files[0];
+
+                            uint origVol;
+                            ulong origIdx;
+                            uint origLinks;
+                            bool hasOrigId = NativeWin32.TryGetFileIdentity(orig.Path, out origVol, out origIdx, out origLinks);
+
+                            List<DuplicateFileEntry> kept = new List<DuplicateFileEntry>();
+                            kept.Add(orig);
+                            orig.IsSelectedForRecycle = false;
+
+                            for (int f = 0; f < grp.Files.Count; f++)
+                            {
+                                DuplicateFileEntry item = grp.Files[f];
+                                if (object.ReferenceEquals(item, orig)) continue;
+                                item.IsSelectedForRecycle = false;
+
+                                uint itemVol;
+                                ulong itemIdx;
+                                uint itemLinks;
+                                if (hasOrigId && NativeWin32.TryGetFileIdentity(item.Path, out itemVol, out itemIdx, out itemLinks) &&
+                                    itemVol == origVol && itemIdx == origIdx)
+                                {
+                                    currentResult.SkippedHardlinks++;
+                                    continue;
+                                }
+                                kept.Add(item);
+                            }
+
+                            if (kept.Count >= 2)
+                            {
+                                grp.Files = kept;
+                                remainingGroups.Add(grp);
+                                newWasted += grp.WastedBytes;
+                                newCopies += (kept.Count - 1);
+                            }
+                        }
+
+                        currentResult.Groups = remainingGroups;
+                        currentResult.TotalWastedBytes = newWasted;
+                        currentResult.TotalDuplicateCopies = newCopies;
+
+                        RecordDuplicatesHardlinked(hlRes);
+                        RefreshDriveBar(GetSelectedDriveRoot(), false);
+                        UpdateTotalFreedStatus();
+                        UpdateReportPreviewText();
+                    }
+
+                    PopulateDuplicatesUi(currentResult);
+                    UpdateActionButtonsEnabled();
+                    SetStatus(hlRes.Message, 100);
+
+                    StringBuilder sb = new StringBuilder();
+                    sb.AppendLine(hlRes.Message);
+                    if (!string.IsNullOrEmpty(journalPath) && hlRes.LinkedCount > 0)
+                    {
+                        sb.AppendLine("Журнал операций: " + journalPath);
+                    }
+                    if (hlRes.Errors != null && hlRes.Errors.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("Ошибки / пропуски:");
+                        for (int i = 0; i < Math.Min(8, hlRes.Errors.Count); i++)
+                        {
+                            sb.AppendLine("- " + hlRes.Errors[i]);
+                        }
+                    }
+                    DarkMessageBox.Show(
+                        this,
+                        sb.ToString(),
+                        "Hardlink-дедупликация",
+                        MessageBoxButtons.OK,
+                        (hlRes.Errors != null && hlRes.Errors.Count > 0) ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+                });
+            });
+        }
+
+        private bool ShowDuplicateHardlinkConfirmDialog(List<string> paths, long totalBytes)
+        {
+            using (Form dlg = new Form())
+            {
+                Theme.StyleForm(dlg);
+                dlg.Text = "Связать дубликаты жёсткими ссылками NTFS (Hardlink)";
+                dlg.Size = new Size(820, 520);
+                dlg.MinimumSize = new Size(640, 420);
+                dlg.StartPosition = FormStartPosition.CenterParent;
+
+                Panel banner = new Panel();
+                banner.Dock = DockStyle.Top;
+                banner.Height = 72;
+                banner.BackColor = Theme.AccentSoftBg;
+                banner.Padding = new Padding(16, 10, 14, 8);
+                banner.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    Panel p = sender as Panel;
+                    if (p != null)
+                    {
+                        e.Graphics.DrawLine(Theme.PenBorderSubtle, 0, p.Height - 1, p.Width, p.Height - 1);
+                        Theme.DrawLeftStripe(e.Graphics, p.ClientRectangle, Theme.AccentBright, 3);
+                    }
+                };
+
+                Label lblTitle = new Label();
+                lblTitle.Dock = DockStyle.Top;
+                lblTitle.Height = 22;
+                lblTitle.Font = Theme.FontTitle;
+                lblTitle.ForeColor = Theme.AccentSoftText;
+                lblTitle.Text = string.Format("Связать жёсткими ссылками: {0} файлов (оценка экономии: {1})", paths.Count, FormatHelper.FormatBytes(totalBytes));
+
+                Label lblSub = new Label();
+                lblSub.Dock = DockStyle.Fill;
+                lblSub.Font = Theme.FontSmall;
+                lblSub.ForeColor = Theme.TextPrimary;
+                lblSub.Text = "Файлы останутся по обоим путям, дубликаты заменяются жёсткими ссылками NTFS (только в пределах одного тома NTFS, с повторной проверкой SHA-256).";
+
+                banner.Controls.Add(lblSub);
+                banner.Controls.Add(lblTitle);
+
+                Panel body = new Panel();
+                body.Dock = DockStyle.Fill;
+                body.Padding = new Padding(12);
+                body.BackColor = Theme.BgBase;
+
+                DarkTextBox txt = new DarkTextBox();
+                txt.Dock = DockStyle.Fill;
+                txt.Multiline = true;
+                txt.ReadOnly = true;
+                txt.ScrollBars = ScrollBars.Both;
+                txt.WordWrap = false;
+                txt.TextBoxFont = Theme.FontMono;
+
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < Math.Min(100, paths.Count); i++)
+                {
+                    sb.AppendLine(string.Format("{0,3}. {1}", i + 1, paths[i]));
+                }
+                if (paths.Count > 100)
+                {
+                    sb.AppendLine(string.Format("... и ещё {0} файлов", paths.Count - 100));
+                }
+                txt.Text = sb.ToString();
+                txt.SelectTop();
+                body.Controls.Add(txt);
+
+                Panel footer = new Panel();
+                footer.Dock = DockStyle.Bottom;
+                footer.Height = 60;
+                footer.BackColor = Theme.BgSurface;
+                footer.Padding = new Padding(12, 10, 12, 10);
+                footer.Paint += delegate(object sender, PaintEventArgs e)
+                {
+                    Panel p = sender as Panel;
+                    if (p != null) e.Graphics.DrawLine(Theme.PenBorderSubtle, 0, 0, p.Width, 0);
+                };
+
+                DarkButton btnCancel = new DarkButton("Отмена", ButtonVariant.Ghost, 108, 40);
+                btnCancel.Dock = DockStyle.Right;
+                btnCancel.DialogResult = DialogResult.Cancel;
+
+                Panel sp = new Panel();
+                sp.Dock = DockStyle.Right;
+                sp.Width = 12;
+
+                DarkSlideToConfirm slideConfirm = new DarkSlideToConfirm(
+                    "Потяните вправо, чтобы связать (Hardlink) — " + FormatHelper.FormatBytes(totalBytes));
+                slideConfirm.Dock = DockStyle.Fill;
+                slideConfirm.Confirmed += delegate
+                {
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+
+                footer.Controls.Add(slideConfirm);
+                footer.Controls.Add(sp);
+                footer.Controls.Add(btnCancel);
+
+                dlg.AcceptButton = null;
+                dlg.CancelButton = btnCancel;
+                dlg.Controls.Add(body);
+                dlg.Controls.Add(banner);
+                dlg.Controls.Add(footer);
+                return dlg.ShowDialog(this) == DialogResult.OK;
+            }
+        }
+
+        private void RecordDuplicatesHardlinked(HardlinkDedupeResult res)
+        {
+            if (res == null || res.LinkedCount <= 0) return;
+            string driveRoot = GetSelectedDriveRoot();
+            if (_lastRealCleanSummary == null)
+            {
+                _lastRealCleanSummary = new CleanSummary();
+                _lastRealCleanSummary.DriveRoot = driveRoot;
+                _lastRealCleanSummary.DryRun = false;
+                _lastRealCleanSummary.DriveBefore = _initialDriveUsage ?? NativeWin32.GetDriveUsage(driveRoot);
+            }
+            _lastRealCleanSummary.DriveAfter = NativeWin32.GetDriveUsage(driveRoot);
+            _lastRealCleanSummary.DuplicatesFreedBytes += res.SavedBytes;
         }
 
         private void RecordDuplicatesCleaned(DuplicateRecycleResult res)

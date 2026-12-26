@@ -67,203 +67,267 @@ namespace DiskTriage
                 return result;
             }
 
-            ReportProgress(progressCallback, "Быстрое многопоточное сканирование диска " + root + "...", 15);
-
             long usedBasis = result.DriveBefore.UsedBytes > 0 ? result.DriveBefore.UsedBytes : 1;
-            long deepRecordThreshold = Math.Min(DeepFolderMinBytes, Math.Max(100L * 1024L * 1024L, usedBasis / 50L)); // 1 ГБ или 2% занятого
+            List<FolderEntry> topFoldersForDiff = new List<FolderEntry>();
 
-            ConcurrentDictionary<string, FolderAgg> folderTotals = new ConcurrentDictionary<string, FolderAgg>(StringComparer.OrdinalIgnoreCase);
-            ConcurrentBag<LargeFileEntry> largeFiles = new ConcurrentBag<LargeFileEntry>();
-            ConcurrentBag<DevArtifactEntry> devArtifacts = new ConcurrentBag<DevArtifactEntry>();
-            DateTime devStaleCutoffUtc = DateTime.UtcNow.AddDays(-DevArtifactMinStaleDays);
-            ScanCounters counters = new ScanCounters();
-
-            long rootDirectFileBytes = 0;
-
-            int rootErr;
-            List<Win32FindEntry> topEntries = NativeWin32.EnumerateDirectory(root, "*", out rootErr);
-            List<string> topDirs = new List<string>();
-
-            for (int i = 0; i < topEntries.Count; i++)
+            MftScanOutput mftOutput;
+            bool usedMft = MftFastScanner.TryScanDrive(root, usedBasis, cancellationToken, progressCallback, out mftOutput);
+            if (usedMft && mftOutput != null)
             {
-                Win32FindEntry entry = topEntries[i];
-                if (entry.IsReparsePoint)
-                {
-                    Interlocked.Increment(ref counters.SkippedReparse);
-                    continue;
-                }
-                if (entry.IsCloudPlaceholder)
-                {
-                    Interlocked.Increment(ref counters.SkippedCloud);
-                    continue;
-                }
+                result.UsedMftScanner = true;
+                result.ScannedBytes = mftOutput.TotalScannedBytes;
+                result.UnaccountedSystemBytes = result.DriveBefore.UsedBytes > mftOutput.TotalScannedBytes
+                    ? (result.DriveBefore.UsedBytes - mftOutput.TotalScannedBytes)
+                    : 0;
+                result.TotalFilesScanned = mftOutput.TotalFiles;
+                result.TotalDirsScanned = mftOutput.TotalDirectories;
+                result.SkippedReparsePoints = mftOutput.SkippedReparsePoints;
+                result.SkippedCloudFiles = mftOutput.SkippedCloudFiles;
+                result.AccessDeniedCount = 0;
 
-                if (entry.IsDirectory)
-                {
-                    topDirs.Add(Path.Combine(root, entry.Name));
-                }
-                else
-                {
-                    rootDirectFileBytes += entry.SizeBytes;
-                    Interlocked.Increment(ref counters.TotalFiles);
-                    if (entry.SizeBytes >= LargeFileThresholdBytes)
-                    {
-                        largeFiles.Add(MakeLargeFile(Path.Combine(root, entry.Name), entry));
-                    }
-                }
+                result.TopFolders = mftOutput.TopFolders;
+                result.TopLargeFiles = mftOutput.TopLargeFiles;
+                result.TreemapRoot = mftOutput.TreemapRoot;
+                result.ColdStorageBuckets = mftOutput.ColdStorageBuckets;
+                result.AbandonedDevArtifacts = mftOutput.AbandonedDevArtifacts;
+                result.SystemInfo.WinSxSBytes = mftOutput.WinSxSBytes;
+                result.SystemInfo.WindowsOldBytes = mftOutput.WindowsOldBytes;
+                topFoldersForDiff = mftOutput.TopFoldersForDiff;
             }
-
-            // Раскрываем глубину 1 → 2, чтобы многопоточно обходить Users\*, ProgramData\*, Program Files\*, D:\Projects\*
-            List<Tuple<string, FolderAgg>> depth1Aggs = new List<Tuple<string, FolderAgg>>();
-            List<Depth2WorkItem> workItems = new List<Depth2WorkItem>();
-
-            for (int i = 0; i < topDirs.Count; i++)
+            else if (cancellationToken.IsCancellationRequested)
             {
-                if (cancellationToken.IsCancellationRequested) break;
-                string d1 = topDirs[i];
-                FolderAgg d1Agg = new FolderAgg();
-                depth1Aggs.Add(Tuple.Create(d1, d1Agg));
-                Interlocked.Increment(ref counters.TotalDirs);
+                result.Cancelled = true;
+                result.DurationSeconds = sw.Elapsed.TotalSeconds;
+                return result;
+            }
+            else
+            {
+                result.UsedMftScanner = false;
+                ReportProgress(progressCallback, "Быстрое многопоточное сканирование диска " + root + "...", 15);
 
-                int d1Err;
-                List<Win32FindEntry> d1Entries = NativeWin32.EnumerateDirectory(d1, "*", out d1Err);
-                if (d1Err == 5)
-                {
-                    Interlocked.Increment(ref counters.AccessDenied);
-                    continue;
-                }
+                long deepRecordThreshold = Math.Min(DeepFolderMinBytes, Math.Max(100L * 1024L * 1024L, usedBasis / 50L)); // 1 ГБ или 2% занятого
 
-                for (int j = 0; j < d1Entries.Count; j++)
+                ConcurrentDictionary<string, FolderAgg> folderTotals = new ConcurrentDictionary<string, FolderAgg>(StringComparer.OrdinalIgnoreCase);
+                ConcurrentBag<LargeFileEntry> largeFiles = new ConcurrentBag<LargeFileEntry>();
+                ConcurrentBag<DevArtifactEntry> devArtifacts = new ConcurrentBag<DevArtifactEntry>();
+                ColdStorageAccumulator coldAcc = new ColdStorageAccumulator();
+                DateTime devStaleCutoffUtc = DateTime.UtcNow.AddDays(-DevArtifactMinStaleDays);
+                ScanCounters counters = new ScanCounters();
+
+                long rootDirectFileBytes = 0;
+
+                int rootErr;
+                List<Win32FindEntry> topEntries = NativeWin32.EnumerateDirectory(root, "*", out rootErr);
+                List<string> topDirs = new List<string>();
+
+                for (int i = 0; i < topEntries.Count; i++)
                 {
-                    Win32FindEntry e = d1Entries[j];
-                    if (e.IsReparsePoint)
+                    Win32FindEntry entry = topEntries[i];
+                    if (entry.IsReparsePoint)
                     {
                         Interlocked.Increment(ref counters.SkippedReparse);
                         continue;
                     }
-                    if (e.IsCloudPlaceholder)
+                    if (entry.IsCloudPlaceholder)
                     {
                         Interlocked.Increment(ref counters.SkippedCloud);
                         continue;
                     }
-                    if (e.IsDirectory)
+
+                    if (entry.IsDirectory)
                     {
-                        Depth2WorkItem wi = new Depth2WorkItem();
-                        wi.ParentDir = d1;
-                        wi.ParentAgg = d1Agg;
-                        wi.ChildDir = d1 + "\\" + e.Name;
-                        workItems.Add(wi);
+                        topDirs.Add(Path.Combine(root, entry.Name));
                     }
                     else
                     {
-                        d1Agg.SizeBytes += e.SizeBytes;
-                        d1Agg.FileCount += 1;
+                        rootDirectFileBytes += entry.SizeBytes;
                         Interlocked.Increment(ref counters.TotalFiles);
-                        if (e.SizeBytes >= LargeFileThresholdBytes)
+                        coldAcc.AddFile(root, entry.Name, entry.SizeBytes, entry.LastWriteTimeUtc, entry.CreationTimeUtc);
+                        if (entry.SizeBytes >= LargeFileThresholdBytes)
                         {
-                            largeFiles.Add(MakeLargeFile(d1 + "\\" + e.Name, e));
+                            largeFiles.Add(MakeLargeFile(Path.Combine(root, entry.Name), entry));
                         }
                     }
                 }
-            }
 
-            int completedWork = 0;
-            int totalWork = Math.Max(1, workItems.Count);
+                // Раскрываем глубину 1 → 2, чтобы многопоточно обходить Users\*, ProgramData\*, Program Files\*, D:\Projects\*
+                List<Tuple<string, FolderAgg>> depth1Aggs = new List<Tuple<string, FolderAgg>>();
+                List<Depth2WorkItem> workItems = new List<Depth2WorkItem>();
 
-            ParallelOptions po = new ParallelOptions();
-            po.CancellationToken = cancellationToken;
-            po.MaxDegreeOfParallelism = Math.Max(2, Math.Min(Environment.ProcessorCount, 8));
-
-            try
-            {
-                Parallel.ForEach(workItems, po, delegate(Depth2WorkItem wi)
+                for (int i = 0; i < topDirs.Count; i++)
                 {
-                    if (cancellationToken.IsCancellationRequested)
+                    if (cancellationToken.IsCancellationRequested) break;
+                    string d1 = topDirs[i];
+                    FolderAgg d1Agg = new FolderAgg();
+                    depth1Aggs.Add(Tuple.Create(d1, d1Agg));
+                    Interlocked.Increment(ref counters.TotalDirs);
+
+                    int d1Err;
+                    List<Win32FindEntry> d1Entries = NativeWin32.EnumerateDirectory(d1, "*", out d1Err);
+                    if (d1Err == 5)
                     {
-                        return;
+                        Interlocked.Increment(ref counters.AccessDenied);
+                        continue;
                     }
-                    FolderAgg sub = ScanSubtree(wi.ChildDir, 2, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, counters, cancellationToken);
-                    if (sub.SizeBytes > 0)
+
+                    for (int j = 0; j < d1Entries.Count; j++)
                     {
-                        Interlocked.Add(ref wi.ParentAgg.SizeBytes, sub.SizeBytes);
+                        Win32FindEntry e = d1Entries[j];
+                        if (e.IsReparsePoint)
+                        {
+                            Interlocked.Increment(ref counters.SkippedReparse);
+                            continue;
+                        }
+                        if (e.IsCloudPlaceholder)
+                        {
+                            Interlocked.Increment(ref counters.SkippedCloud);
+                            continue;
+                        }
+                        if (e.IsDirectory)
+                        {
+                            Depth2WorkItem wi = new Depth2WorkItem();
+                            wi.ParentDir = d1;
+                            wi.ParentAgg = d1Agg;
+                            wi.ChildDir = d1 + "\\" + e.Name;
+                            workItems.Add(wi);
+                        }
+                        else
+                        {
+                            d1Agg.SizeBytes += e.SizeBytes;
+                            d1Agg.FileCount += 1;
+                            Interlocked.Increment(ref counters.TotalFiles);
+                            coldAcc.AddFile(d1, e.Name, e.SizeBytes, e.LastWriteTimeUtc, e.CreationTimeUtc);
+                            if (e.SizeBytes >= LargeFileThresholdBytes)
+                            {
+                                largeFiles.Add(MakeLargeFile(d1 + "\\" + e.Name, e));
+                            }
+                        }
                     }
-                    if (sub.FileCount > 0)
+                }
+
+                int completedWork = 0;
+                int totalWork = Math.Max(1, workItems.Count);
+
+                ParallelOptions po = new ParallelOptions();
+                po.CancellationToken = cancellationToken;
+                po.MaxDegreeOfParallelism = Math.Max(2, Math.Min(Environment.ProcessorCount, 8));
+
+                try
+                {
+                    Parallel.ForEach(workItems, po, delegate(Depth2WorkItem wi)
                     {
-                        Interlocked.Add(ref wi.ParentAgg.FileCount, sub.FileCount);
-                    }
-                    int done = Interlocked.Increment(ref completedWork);
-                    if (done == totalWork || (done % 4) == 0)
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            return;
+                        }
+                        FolderAgg sub = ScanSubtree(wi.ChildDir, 2, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, coldAcc, counters, cancellationToken);
+                        if (sub.SizeBytes > 0)
+                        {
+                            Interlocked.Add(ref wi.ParentAgg.SizeBytes, sub.SizeBytes);
+                        }
+                        if (sub.FileCount > 0)
+                        {
+                            Interlocked.Add(ref wi.ParentAgg.FileCount, sub.FileCount);
+                        }
+                        int done = Interlocked.Increment(ref completedWork);
+                        if (done == totalWork || (done % 4) == 0)
+                        {
+                            int pct = 15 + (int)(60.0 * done / totalWork);
+                            ReportProgress(progressCallback, string.Format("Сканирование: {0} ({1}/{2})", wi.ChildDir, done, totalWork), pct);
+                        }
+                    });
+                }
+                catch (OperationCanceledException)
+                {
+                    result.Cancelled = true;
+                }
+
+                long scannedTotalBytes = rootDirectFileBytes;
+                for (int i = 0; i < depth1Aggs.Count; i++)
+                {
+                    FolderAgg d1Agg = depth1Aggs[i].Item2;
+                    scannedTotalBytes += d1Agg.SizeBytes;
+                    if (d1Agg.SizeBytes > 0)
                     {
-                        int pct = 15 + (int)(60.0 * done / totalWork);
-                        ReportProgress(progressCallback, string.Format("Сканирование: {0} ({1}/{2})", wi.ChildDir, done, totalWork), pct);
+                        folderTotals[depth1Aggs[i].Item1] = d1Agg;
                     }
+                }
+
+                result.ScannedBytes = scannedTotalBytes;
+                result.UnaccountedSystemBytes = result.DriveBefore.UsedBytes > scannedTotalBytes
+                    ? (result.DriveBefore.UsedBytes - scannedTotalBytes)
+                    : 0;
+                result.TotalFilesScanned = counters.TotalFiles;
+                result.TotalDirsScanned = counters.TotalDirs;
+                result.SkippedReparsePoints = counters.SkippedReparse;
+                result.SkippedCloudFiles = counters.SkippedCloud;
+                result.AccessDeniedCount = counters.AccessDenied;
+
+                result.TopFolders = BuildTopFoldersWithoutMatryoshka(folderTotals, usedBasis, 25);
+                result.ColdStorageBuckets = coldAcc.BuildBuckets();
+
+                // Строим Treemap глубиной до 4 уровней и Топ-250 папок для Diff-снимка
+                Dictionary<string, Tuple<long, long>> treemapMap = new Dictionary<string, Tuple<long, long>>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, FolderAgg> kv in folderTotals)
+                {
+                    if (kv.Value.SizeBytes <= 0) continue;
+                    treemapMap[kv.Key] = Tuple.Create(kv.Value.SizeBytes, kv.Value.FileCount);
+                    FolderEntry fe = new FolderEntry();
+                    fe.Path = kv.Key;
+                    fe.DisplayName = kv.Key;
+                    fe.SizeBytes = kv.Value.SizeBytes;
+                    fe.FileCount = kv.Value.FileCount;
+                    fe.PercentOfUsed = Math.Min(100.0, (double)kv.Value.SizeBytes * 100.0 / (double)usedBasis);
+                    topFoldersForDiff.Add(fe);
+                }
+                result.TreemapRoot = MftFastScanner.BuildTreemapFromFolderSizes(root, scannedTotalBytes, counters.TotalFiles, treemapMap);
+
+                List<LargeFileEntry> sortedLarge = largeFiles.ToList();
+                sortedLarge.Sort(delegate(LargeFileEntry a, LargeFileEntry b)
+                {
+                    return b.SizeBytes.CompareTo(a.SizeBytes);
                 });
-            }
-            catch (OperationCanceledException)
-            {
-                result.Cancelled = true;
-            }
+                result.TopLargeFiles = sortedLarge.Take(50).ToList();
 
-            long scannedTotalBytes = rootDirectFileBytes;
-            for (int i = 0; i < depth1Aggs.Count; i++)
-            {
-                FolderAgg d1Agg = depth1Aggs[i].Item2;
-                scannedTotalBytes += d1Agg.SizeBytes;
-                if (d1Agg.SizeBytes > 0)
+                // WinSxS и Windows.old берутся прямо из уже посчитанных итогов сканирования (без повторных проходов!)
+                string winSxS = Path.Combine(root, "Windows\\WinSxS");
+                FolderAgg winSxSAgg;
+                if (folderTotals.TryGetValue(winSxS, out winSxSAgg))
                 {
-                    folderTotals[depth1Aggs[i].Item1] = d1Agg;
+                    result.SystemInfo.WinSxSBytes = winSxSAgg.SizeBytes;
                 }
-            }
 
-            result.ScannedBytes = scannedTotalBytes;
-            result.UnaccountedSystemBytes = result.DriveBefore.UsedBytes > scannedTotalBytes
-                ? (result.DriveBefore.UsedBytes - scannedTotalBytes)
-                : 0;
-            result.TotalFilesScanned = counters.TotalFiles;
-            result.TotalDirsScanned = counters.TotalDirs;
-            result.SkippedReparsePoints = counters.SkippedReparse;
-            result.SkippedCloudFiles = counters.SkippedCloud;
-            result.AccessDeniedCount = counters.AccessDenied;
-
-            result.TopFolders = BuildTopFoldersWithoutMatryoshka(folderTotals, usedBasis, 25);
-
-            List<LargeFileEntry> sortedLarge = largeFiles.ToList();
-            sortedLarge.Sort(delegate(LargeFileEntry a, LargeFileEntry b)
-            {
-                return b.SizeBytes.CompareTo(a.SizeBytes);
-            });
-            result.TopLargeFiles = sortedLarge.Take(50).ToList();
-
-            // WinSxS и Windows.old берутся прямо из уже посчитанных итогов сканирования (без повторных проходов!)
-            string winSxS = Path.Combine(root, "Windows\\WinSxS");
-            FolderAgg winSxSAgg;
-            if (folderTotals.TryGetValue(winSxS, out winSxSAgg))
-            {
-                result.SystemInfo.WinSxSBytes = winSxSAgg.SizeBytes;
-            }
-
-            long winOldBytes = 0;
-            string[] winOldNames = new string[] { "Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS", "$GetCurrent", "$SysReset" };
-            for (int i = 0; i < winOldNames.Length; i++)
-            {
-                FolderAgg woAgg;
-                if (folderTotals.TryGetValue(Path.Combine(root, winOldNames[i]), out woAgg))
+                long winOldBytes = 0;
+                string[] winOldNames = new string[] { "Windows.old", "$WINDOWS.~BT", "$WINDOWS.~WS", "$GetCurrent", "$SysReset" };
+                for (int i = 0; i < winOldNames.Length; i++)
                 {
-                    winOldBytes += woAgg.SizeBytes;
+                    FolderAgg woAgg;
+                    if (folderTotals.TryGetValue(Path.Combine(root, winOldNames[i]), out woAgg))
+                    {
+                        winOldBytes += woAgg.SizeBytes;
+                    }
                 }
-            }
-            result.SystemInfo.WindowsOldBytes = winOldBytes;
+                result.SystemInfo.WindowsOldBytes = winOldBytes;
 
-            List<DevArtifactEntry> sortedArtifacts = devArtifacts.ToList();
-            sortedArtifacts.Sort(delegate(DevArtifactEntry a, DevArtifactEntry b)
-            {
-                return b.SizeBytes.CompareTo(a.SizeBytes);
-            });
-            if (sortedArtifacts.Count > 50)
-            {
-                sortedArtifacts.RemoveRange(50, sortedArtifacts.Count - 50);
+                List<DevArtifactEntry> sortedArtifacts = devArtifacts.ToList();
+                sortedArtifacts.Sort(delegate(DevArtifactEntry a, DevArtifactEntry b)
+                {
+                    return b.SizeBytes.CompareTo(a.SizeBytes);
+                });
+                if (sortedArtifacts.Count > 50)
+                {
+                    sortedArtifacts.RemoveRange(50, sortedArtifacts.Count - 50);
+                }
+                result.AbandonedDevArtifacts = sortedArtifacts;
             }
-            result.AbandonedDevArtifacts = sortedArtifacts;
+
+            // Diff-снимок и поиск уже распакованных архивов (в обоих режимах: MFT и FindFirstFileExW)
+            if (!cancellationToken.IsCancellationRequested && !result.Cancelled)
+            {
+                ReportProgress(progressCallback, "Сравнение со снимком диска и поиск распакованных архивов...", 74);
+                result.SnapshotDiff = DiskSnapshotDiff.ComputeDiff(root, topFoldersForDiff);
+                result.UnpackedArchives = ColdStorageAnalyzer.FindUnpackedArchives(root, null, cancellationToken);
+            }
 
             // Топ-20 установленных программ из реестра Uninstall
             if (!cancellationToken.IsCancellationRequested)
@@ -298,6 +362,7 @@ namespace DiskTriage
             ConcurrentDictionary<string, FolderAgg> folderTotals,
             ConcurrentBag<LargeFileEntry> largeFiles,
             ConcurrentBag<DevArtifactEntry> devArtifacts,
+            ColdStorageAccumulator coldAcc,
             ScanCounters counters,
             CancellationToken ct)
         {
@@ -339,7 +404,7 @@ namespace DiskTriage
                 if (entry.IsDirectory)
                 {
                     string subPath = dirPath + "\\" + entry.Name;
-                    FolderAgg sub = ScanSubtree(subPath, depth + 1, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, counters, ct);
+                    FolderAgg sub = ScanSubtree(subPath, depth + 1, deepRecordThreshold, devStaleCutoffUtc, folderTotals, largeFiles, devArtifacts, coldAcc, counters, ct);
                     agg.SizeBytes += sub.SizeBytes;
                     agg.FileCount += sub.FileCount;
                 }
@@ -348,6 +413,10 @@ namespace DiskTriage
                     agg.SizeBytes += entry.SizeBytes;
                     agg.FileCount += 1;
                     Interlocked.Increment(ref counters.TotalFiles);
+                    if (coldAcc != null)
+                    {
+                        coldAcc.AddFile(dirPath, entry.Name, entry.SizeBytes, entry.LastWriteTimeUtc, entry.CreationTimeUtc);
+                    }
 
                     // Собираем fullPath ТОЛЬКО для крупных файлов >= 500 МБ (экономит ~1 ГБ GC-мусора)
                     if (entry.SizeBytes >= LargeFileThresholdBytes)
@@ -357,8 +426,10 @@ namespace DiskTriage
                 }
             }
 
-            // Записываем папки depth 1..3 + тяжёлые папки (>= 1 ГБ или >= 2% занятого) до глубины 8
-            bool record = (depth <= 3) || (depth <= MaxTopFolderDepth && agg.SizeBytes >= deepRecordThreshold);
+            // Записываем папки depth 1..3, depth 4 (>= 1 МБ для Treemap) + тяжёлые папки (>= 1 ГБ или >= 2% занятого) до глубины 8
+            bool record = (depth <= 3) ||
+                          (depth == 4 && agg.SizeBytes >= 1024L * 1024L) ||
+                          (depth <= MaxTopFolderDepth && agg.SizeBytes >= deepRecordThreshold);
             if (record && agg.SizeBytes > 0)
             {
                 folderTotals[dirPath] = agg;

@@ -69,7 +69,7 @@ namespace DiskTriage
             _cardSecDefender = new DarkMetricCard("Microsoft Defender");
             _cardSecExclHosts = new DarkMetricCard("Исключения / Hosts");
             _cardSecStartupTasks = new DarkMetricCard("Автозагрузка / Задачи / Службы");
-            _cardSecProcScans = new DarkMetricCard("Процессы / Сканеры");
+            _cardSecProcScans = new DarkMetricCard("Процессы / Сеть / Сканеры");
             _cardSecProcScans.Margin = new Padding(0);
 
             secCards.Controls.Add(_cardSecDefender, 0, 0);
@@ -179,6 +179,15 @@ namespace DiskTriage
             _btnSecRestoreExcl.Enabled = true;
             _btnSecRestoreExcl.Click += OnSecRestoreExclClick;
 
+            Panel spSt3 = new Panel();
+            spSt3.Dock = DockStyle.Left;
+            spSt3.Width = 6;
+
+            _btnSecReputation = new DarkButton("Репутация / VT…", ButtonVariant.Secondary, 148, 28);
+            _btnSecReputation.Dock = DockStyle.Left;
+            _btnSecReputation.Enabled = true;
+            _btnSecReputation.Click += OnSecReputationClick;
+
             _chkSecShowTrusted = new DarkToggleSwitch("Показывать доверенные", 196);
             _chkSecShowTrusted.Dock = DockStyle.Right;
             _chkSecShowTrusted.Checked = true;
@@ -191,6 +200,8 @@ namespace DiskTriage
             };
 
             secTrustBar.Controls.Add(_chkSecShowTrusted);
+            secTrustBar.Controls.Add(_btnSecReputation);
+            secTrustBar.Controls.Add(spSt3);
             secTrustBar.Controls.Add(_btnSecRestoreExcl);
             secTrustBar.Controls.Add(spSt2);
             secTrustBar.Controls.Add(_btnSecUntrust);
@@ -354,11 +365,14 @@ namespace DiskTriage
                 rep.SuspiciousTasks.Count > 0 ? (Color?)Theme.AlertAccent : null);
             _cardSecStartupTasks.Subtitle = "автозагрузка / подозр. задачи";
 
+            int suspProc = rep.SuspiciousProcesses != null ? rep.SuspiciousProcesses.Count : 0;
+            int suspNet = rep.SuspiciousConnections != null ? rep.SuspiciousConnections.Count : 0;
+            bool hasProcOrNet = suspProc > 0 || suspNet > 0;
             _cardSecProcScans.SetMetric(
-                rep.SuspiciousProcesses.Count == 0 ? "Чисто (0)" : ("Подозр.: " + rep.SuspiciousProcesses.Count),
-                rep.SuspiciousProcesses.Count == 0 ? (Color?)Theme.AccentSoftText : (Color?)Theme.AlertText,
-                rep.SuspiciousProcesses.Count == 0 ? (Color?)Theme.AccentBright : (Color?)Theme.AlertAccent);
-            _cardSecProcScans.Subtitle = "Quick Scan: " + rep.QuickScanSummary;
+                hasProcOrNet ? string.Format("Проц.: {0} / Сеть: {1}", suspProc, suspNet) : "Чисто (0 / 0)",
+                hasProcOrNet ? (Color?)Theme.AlertText : (Color?)Theme.AccentSoftText,
+                hasProcOrNet ? (Color?)Theme.AlertAccent : (Color?)Theme.AccentBright);
+            _cardSecProcScans.Subtitle = string.Format("Внеш. TCP: {0}  ·  {1}", suspNet, rep.QuickScanSummary);
 
             List<SecurityFinding> snapshot = new List<SecurityFinding>();
             string topCpuLine = "";
@@ -592,6 +606,52 @@ namespace DiskTriage
             OpenPathInExplorer(openPath, File.Exists(openPath));
         }
 
+        private void OnSecReputationClick(object sender, EventArgs e)
+        {
+            if (_isBusy) return;
+            string targetFile = "";
+
+            if (_lvSecurityFindings != null && _lvSecurityFindings.SelectedItems.Count > 0)
+            {
+                SecurityFinding f = _lvSecurityFindings.SelectedItems[0].Tag as SecurityFinding;
+                if (f != null)
+                {
+                    if (!string.IsNullOrEmpty(f.PayloadFilePath) && File.Exists(f.PayloadFilePath))
+                    {
+                        targetFile = f.PayloadFilePath;
+                    }
+                    else
+                    {
+                        string candidate = ResolveFindingOpenPath(f);
+                        if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
+                        {
+                            targetFile = candidate;
+                        }
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(targetFile))
+            {
+                using (OpenFileDialog ofd = new OpenFileDialog())
+                {
+                    ofd.Title = "Выберите файл для проверки репутации, SHA-256 и подписи";
+                    ofd.Filter = "Все файлы (*.*)|*.*";
+                    ofd.CheckFileExists = true;
+                    if (ofd.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(ofd.FileName))
+                    {
+                        return;
+                    }
+                    targetFile = ofd.FileName;
+                }
+            }
+
+            using (FileReputationDialog dlg = new FileReputationDialog(targetFile))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
         private void UpdateSecurityActionButtons()
         {
             if (_lvSecurityFindings == null || _btnSecRemediate == null) return;
@@ -645,6 +705,7 @@ namespace DiskTriage
             if (_btnSecTrust != null) _btnSecTrust.Enabled = !_isBusy && (checkedTrustable > 0 || selectedTrustable);
             if (_btnSecUntrust != null) _btnSecUntrust.Enabled = !_isBusy && selectedTrusted;
             if (_btnSecRestoreExcl != null) _btnSecRestoreExcl.Enabled = !_isBusy;
+            if (_btnSecReputation != null) _btnSecReputation.Enabled = !_isBusy;
 
             if (remediableTotal == 0)
             {

@@ -92,6 +92,34 @@ namespace DiskTriage
             InspectSuspiciousServices(report, ct);
             InspectBrowserPoliciesAndProxy(report, ct);
             InspectPublicDropZone(report, ct);
+            if (ct.IsCancellationRequested)
+            {
+                TrustStore.ApplyToReport(report);
+                ComputeVerdict(report);
+                return report;
+            }
+
+            if (progress != null) progress("Глубокая проверка закрепления (COM Hijack, $PROFILE, Active Setup, LSA)...");
+            InspectDeepPersistence(report, ct);
+            if (ct.IsCancellationRequested)
+            {
+                TrustStore.ApplyToReport(report);
+                ComputeVerdict(report);
+                return report;
+            }
+
+            if (progress != null) progress("Аудит защиты Windows (UAC/Firewall), DNS и корневых сертификатов...");
+            InspectDefenseAndNetworkIntegrity(report, ct);
+            if (ct.IsCancellationRequested)
+            {
+                TrustStore.ApplyToReport(report);
+                ComputeVerdict(report);
+                return report;
+            }
+
+            if (progress != null) progress("Поиск скрытых файлов (Hidden+System), потоков NTFS ADS и сетевых соединений...");
+            InspectStealthFilesAndAds(report, ct);
+            InspectNetworkTelemetry(report, ct);
 
             TrustStore.ApplyToReport(report);
             ComputeVerdict(report);
@@ -1550,7 +1578,40 @@ namespace DiskTriage
                     break;
 
                 case SecurityRemediationKind.QuarantineFile:
+                case SecurityRemediationKind.ResetFileAclAndQuarantine:
                     RemediateQuarantineFile(finding, res, ct);
+                    break;
+
+                case SecurityRemediationKind.RemoveComHijack:
+                    RemediateRemoveComHijack(finding, res);
+                    break;
+
+                case SecurityRemediationKind.DisablePowerShellProfile:
+                    RemediateDisablePowerShellProfile(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RemoveActiveSetup:
+                    RemediateRemoveActiveSetup(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RemoveLogonScript:
+                    RemediateRemoveLogonScript(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RestoreDefenseSetting:
+                    RemediateRestoreDefenseSetting(finding, res);
+                    break;
+
+                case SecurityRemediationKind.ResetDnsToDhcp:
+                    RemediateResetDnsToDhcp(finding, res);
+                    break;
+
+                case SecurityRemediationKind.RemoveUserRootCert:
+                    RemediateRemoveUserRootCert(finding, res);
+                    break;
+
+                case SecurityRemediationKind.DeleteAdsStream:
+                    RemediateDeleteAdsStream(finding, res);
                     break;
 
                 default:

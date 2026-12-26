@@ -34,6 +34,15 @@ namespace DiskTriage
                 case SecurityRemediationKind.RemoveBrowserForceExtension:
                 case SecurityRemediationKind.DisableSystemProxy:
                 case SecurityRemediationKind.QuarantineFile:
+                case SecurityRemediationKind.RemoveComHijack:
+                case SecurityRemediationKind.DisablePowerShellProfile:
+                case SecurityRemediationKind.RemoveActiveSetup:
+                case SecurityRemediationKind.RemoveLogonScript:
+                case SecurityRemediationKind.RestoreDefenseSetting:
+                case SecurityRemediationKind.ResetDnsToDhcp:
+                case SecurityRemediationKind.RemoveUserRootCert:
+                case SecurityRemediationKind.DeleteAdsStream:
+                case SecurityRemediationKind.ResetFileAclAndQuarantine:
                     return true;
                 default:
                     return false;

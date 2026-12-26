@@ -417,6 +417,13 @@ namespace DiskTriage
         public List<DetectedAppEntry> DetectedApps { get; set; }
         public List<DevArtifactEntry> AbandonedDevArtifacts { get; set; }
         public List<LeftoverEntry> Leftovers { get; set; }
+        public bool UsedMftScanner { get; set; }
+        public TreemapNode TreemapRoot { get; set; }
+        public DiskDiffReport SnapshotDiff { get; set; }
+        public List<ColdStorageBucket> ColdStorageBuckets { get; set; }
+        public List<UnpackedArchiveEntry> UnpackedArchives { get; set; }
+        public UsnJournalInfo UsnInfo { get; set; }
+        public List<OrphanedProfileEntry> OrphanedProfiles { get; set; }
 
         public long ScannedBytes { get; set; }
         public long UnaccountedSystemBytes { get; set; }
@@ -440,6 +447,10 @@ namespace DiskTriage
             DetectedApps = new List<DetectedAppEntry>();
             AbandonedDevArtifacts = new List<DevArtifactEntry>();
             Leftovers = new List<LeftoverEntry>();
+            ColdStorageBuckets = new List<ColdStorageBucket>();
+            UnpackedArchives = new List<UnpackedArchiveEntry>();
+            UsnInfo = new UsnJournalInfo();
+            OrphanedProfiles = new List<OrphanedProfileEntry>();
         }
     }
 
@@ -541,7 +552,16 @@ namespace DiskTriage
         DisableSuspiciousService,
         RemoveBrowserForceExtension,
         DisableSystemProxy,
-        QuarantineFile
+        QuarantineFile,
+        RemoveComHijack,
+        DisablePowerShellProfile,
+        RemoveActiveSetup,
+        RemoveLogonScript,
+        RestoreDefenseSetting,
+        ResetDnsToDhcp,
+        RemoveUserRootCert,
+        DeleteAdsStream,
+        ResetFileAclAndQuarantine
     }
 
     public class SecurityFinding
@@ -662,6 +682,7 @@ namespace DiskTriage
         public List<string> HostsEntries { get; set; }
         public List<SecurityFinding> SuspiciousProcesses { get; set; }
         public List<string> TopCpuProcesses { get; set; }
+        public List<NetworkConnectionEntry> SuspiciousConnections { get; set; }
 
         public bool QuickScanRun { get; set; }
         public int QuickScanExitCode { get; set; }
@@ -685,6 +706,7 @@ namespace DiskTriage
             HostsEntries = new List<string>();
             SuspiciousProcesses = new List<SecurityFinding>();
             TopCpuProcesses = new List<string>();
+            SuspiciousConnections = new List<NetworkConnectionEntry>();
             QuickScanSummary = "Не запускалось";
             HollowsHunterSummary = "Не запускалось";
             Findings = new List<SecurityFinding>();
@@ -793,6 +815,214 @@ namespace DiskTriage
             Kind = "";
             FullPath = "";
             ProjectRoot = "";
+        }
+    }
+
+    public class TreemapNode
+    {
+        public string Name { get; set; }
+        public string FullPath { get; set; }
+        public long SizeBytes { get; set; }
+        public long FileCount { get; set; }
+        public bool IsDirectory { get; set; }
+        public List<TreemapNode> Children { get; set; }
+
+        public TreemapNode()
+        {
+            Name = "";
+            FullPath = "";
+            Children = new List<TreemapNode>();
+        }
+    }
+
+    public class FolderDeltaEntry
+    {
+        public string Path { get; set; }
+        public long PreviousBytes { get; set; }
+        public long CurrentBytes { get; set; }
+        public long DeltaBytes { get; set; }
+
+        public FolderDeltaEntry()
+        {
+            Path = "";
+        }
+    }
+
+    public class DiskDiffReport
+    {
+        public string DriveRoot { get; set; }
+        public DateTime PreviousSnapshotUtc { get; set; }
+        public DateTime CurrentSnapshotUtc { get; set; }
+        public long TotalDeltaBytes { get; set; }
+        public List<FolderDeltaEntry> GrownFolders { get; set; }
+        public List<FolderDeltaEntry> ShrunkFolders { get; set; }
+
+        public DiskDiffReport()
+        {
+            DriveRoot = "C:\\";
+            GrownFolders = new List<FolderDeltaEntry>();
+            ShrunkFolders = new List<FolderDeltaEntry>();
+        }
+    }
+
+    public class ColdStorageBucket
+    {
+        public string Category { get; set; }
+        public long BytesOver1Year { get; set; }
+        public long BytesOver2Years { get; set; }
+        public int FileCount { get; set; }
+
+        public ColdStorageBucket()
+        {
+            Category = "";
+        }
+    }
+
+    public class UnpackedArchiveEntry
+    {
+        public string ArchivePath { get; set; }
+        public long ArchiveBytes { get; set; }
+        public string MatchingFolderPath { get; set; }
+        public long FolderBytes { get; set; }
+        public DateTime LastWriteUtc { get; set; }
+
+        public UnpackedArchiveEntry()
+        {
+            ArchivePath = "";
+            MatchingFolderPath = "";
+        }
+    }
+
+    public class CompressionEstimate
+    {
+        public string TargetPath { get; set; }
+        public long TotalBytes { get; set; }
+        public long EstimatedSavedBytes { get; set; }
+        public double EstimatedRatio { get; set; }
+        public int SampledFiles { get; set; }
+        public bool Recommended { get; set; }
+        public string Summary { get; set; }
+
+        public CompressionEstimate()
+        {
+            TargetPath = "";
+            Summary = "";
+        }
+    }
+
+    public class CompressionResult
+    {
+        public bool Success { get; set; }
+        public long BytesBefore { get; set; }
+        public long BytesAfter { get; set; }
+        public long SavedBytes { get; set; }
+        public int ProcessedFiles { get; set; }
+        public string Message { get; set; }
+
+        public CompressionResult()
+        {
+            Message = "";
+        }
+    }
+
+    public class HardlinkDedupeResult
+    {
+        public bool Success { get; set; }
+        public int LinkedCount { get; set; }
+        public long SavedBytes { get; set; }
+        public int SkippedCount { get; set; }
+        public string Message { get; set; }
+        public List<string> Errors { get; set; }
+
+        public HardlinkDedupeResult()
+        {
+            Message = "";
+            Errors = new List<string>();
+        }
+    }
+
+    public class UsnJournalInfo
+    {
+        public bool Available { get; set; }
+        public long CurrentSizeBytes { get; set; }
+        public long MaxSizeBytes { get; set; }
+        public string StatusText { get; set; }
+
+        public UsnJournalInfo()
+        {
+            StatusText = "";
+        }
+    }
+
+    public class OrphanedProfileEntry
+    {
+        public string FolderName { get; set; }
+        public string FullPath { get; set; }
+        public long SizeBytes { get; set; }
+        public DateTime LastModifiedUtc { get; set; }
+        public string Reason { get; set; }
+
+        public OrphanedProfileEntry()
+        {
+            FolderName = "";
+            FullPath = "";
+            Reason = "";
+        }
+    }
+
+    public class AdsStreamEntry
+    {
+        public string FilePath { get; set; }
+        public string StreamName { get; set; }
+        public long SizeBytes { get; set; }
+        public bool IsSuspiciousExecutable { get; set; }
+
+        public AdsStreamEntry()
+        {
+            FilePath = "";
+            StreamName = "";
+        }
+    }
+
+    public class NetworkConnectionEntry
+    {
+        public int Pid { get; set; }
+        public string ProcessName { get; set; }
+        public string ExecutablePath { get; set; }
+        public string LocalEndpoint { get; set; }
+        public string RemoteAddress { get; set; }
+        public int RemotePort { get; set; }
+        public string State { get; set; }
+        public bool IsSigned { get; set; }
+        public bool IsSuspiciousLocation { get; set; }
+
+        public NetworkConnectionEntry()
+        {
+            ProcessName = "";
+            ExecutablePath = "";
+            LocalEndpoint = "";
+            RemoteAddress = "";
+            State = "";
+        }
+    }
+
+    public class FileReputationInfo
+    {
+        public string FilePath { get; set; }
+        public string Sha256 { get; set; }
+        public long SizeBytes { get; set; }
+        public double Entropy { get; set; }
+        public bool LooksPacked { get; set; }
+        public bool HasValidSignature { get; set; }
+        public string SignerName { get; set; }
+        public string VirusTotalUrl { get; set; }
+
+        public FileReputationInfo()
+        {
+            FilePath = "";
+            Sha256 = "";
+            SignerName = "";
+            VirusTotalUrl = "";
         }
     }
 
@@ -934,7 +1164,7 @@ namespace DiskTriage
                     }
                 }
                 catch { }
-                _cachedAppVersion = "5.0.0";
+                _cachedAppVersion = "6.0.0";
                 return _cachedAppVersion;
             }
         }
@@ -1158,6 +1388,18 @@ namespace DiskTriage
             catch
             {
                 return "quarantine";
+            }
+        }
+
+        public static string GetSnapshotsDirectory()
+        {
+            try
+            {
+                return Path.Combine(GetWritableDataDirectory(), "snapshots");
+            }
+            catch
+            {
+                return "snapshots";
             }
         }
 

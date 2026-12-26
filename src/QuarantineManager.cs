@@ -119,88 +119,142 @@ namespace DiskTriage
             }
 
             string cleanSource = Path.GetFullPath(FormatHelper.StripLongPath(sourcePath.Trim()));
-            string qPath = "";
-            string metaPath = "";
+            string originalSddl = "";
+            bool aclResetAttempted = false;
+            bool aclWasReset = false;
 
-            try
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (!Directory.Exists(quarantineDir))
+                string qPath = "";
+                string metaPath = "";
+
+                try
                 {
-                    Directory.CreateDirectory(quarantineDir);
-                }
-
-                string origName = Path.GetFileName(cleanSource) ?? "file";
-                string safeName = SanitizeFileName(origName);
-                string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
-                string shortGuid = Guid.NewGuid().ToString("N").Substring(0, 8);
-                string id = string.Format("{0}_{1}_{2}", stamp, safeName, shortGuid);
-
-                qPath = Path.Combine(quarantineDir, id + ".quarantine");
-                metaPath = Path.Combine(quarantineDir, id + ".meta");
-
-                long totalSize = 0;
-                string sha256Hex = "";
-
-                using (SHA256 sha = SHA256.Create())
-                using (FileStream src = new FileStream(cleanSource, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                using (FileStream dst = new FileStream(qPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    dst.Write(MagicHeader, 0, MagicHeader.Length);
-
-                    byte[] inBuf = new byte[BufferSize];
-                    byte[] outBuf = new byte[BufferSize];
-                    int read;
-                    while ((read = src.Read(inBuf, 0, inBuf.Length)) > 0)
+                    if (!Directory.Exists(quarantineDir))
                     {
-                        sha.TransformBlock(inBuf, 0, read, null, 0);
-                        for (int i = 0; i < read; i++)
-                        {
-                            outBuf[i] = (byte)(inBuf[i] ^ XorMask);
-                        }
-                        dst.Write(outBuf, 0, read);
-                        totalSize += read;
+                        Directory.CreateDirectory(quarantineDir);
                     }
-                    sha.TransformFinalBlock(new byte[0], 0, 0);
-                    sha256Hex = BytesToHex(sha.Hash);
-                    dst.Flush();
+
+                    string origName = Path.GetFileName(cleanSource) ?? "file";
+                    string safeName = SanitizeFileName(origName);
+                    string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                    string shortGuid = Guid.NewGuid().ToString("N").Substring(0, 8);
+                    string id = string.Format("{0}_{1}_{2}", stamp, safeName, shortGuid);
+
+                    qPath = Path.Combine(quarantineDir, id + ".quarantine");
+                    metaPath = Path.Combine(quarantineDir, id + ".meta");
+
+                    long totalSize = 0;
+                    string sha256Hex = "";
+
+                    using (SHA256 sha = SHA256.Create())
+                    using (FileStream src = new FileStream(cleanSource, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (FileStream dst = new FileStream(qPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        dst.Write(MagicHeader, 0, MagicHeader.Length);
+
+                        byte[] inBuf = new byte[BufferSize];
+                        byte[] outBuf = new byte[BufferSize];
+                        int read;
+                        while ((read = src.Read(inBuf, 0, inBuf.Length)) > 0)
+                        {
+                            sha.TransformBlock(inBuf, 0, read, null, 0);
+                            for (int i = 0; i < read; i++)
+                            {
+                                outBuf[i] = (byte)(inBuf[i] ^ XorMask);
+                            }
+                            dst.Write(outBuf, 0, read);
+                            totalSize += read;
+                        }
+                        sha.TransformFinalBlock(new byte[0], 0, 0);
+                        sha256Hex = BytesToHex(sha.Hash);
+                        dst.Flush();
+                    }
+
+                    DateTime nowUtc = DateTime.UtcNow;
+                    QuarantineEntry created = new QuarantineEntry();
+                    created.Id = id;
+                    created.QuarantinePath = qPath;
+                    created.MetaPath = metaPath;
+                    created.OriginalPath = cleanSource;
+                    created.Sha256 = sha256Hex;
+                    created.SizeBytes = totalSize;
+                    created.QuarantinedAtUtc = nowUtc;
+                    created.ThreatCategory = SanitizeMetaValue(threatCategory);
+                    created.ThreatTitle = SanitizeMetaValue(threatTitle);
+                    created.PersistenceAction = SanitizeMetaValue(persistenceAction);
+
+                    WriteMetaFile(metaPath, created, originalSddl);
+
+                    int delErr;
+                    if (!NativeWin32.TryDeleteFile(cleanSource, out delErr))
+                    {
+                        if (delErr == 5 && !aclResetAttempted && FormatHelper.IsAdministrator())
+                        {
+                            aclResetAttempted = true;
+                            string sddl;
+                            string aclMsg;
+                            if (AclResetter.TryTakeOwnershipAndClearDenyAces(cleanSource, out sddl, out aclMsg))
+                            {
+                                aclWasReset = true;
+                                originalSddl = sddl ?? "";
+                                WriteMetaFile(metaPath, created, originalSddl);
+                                if (NativeWin32.TryDeleteFile(cleanSource, out delErr))
+                                {
+                                    entry = created;
+                                    message = string.Format("Враждебный ACL сброшен, файл обезврежен и перемещён в Карантин ({0}, SHA-256 и OriginalSddl сохранены).", Path.GetFileName(qPath));
+                                    return true;
+                                }
+                            }
+                        }
+
+                        // Откатываем незавершённый перенос, если оригинал заблокирован
+                        TryDeleteQuiet(qPath);
+                        TryDeleteQuiet(metaPath);
+                        message = string.Format("Файл заблокирован и не может быть удалён после копирования (код Win32 {0}).", delErr);
+                        return false;
+                    }
+
+                    entry = created;
+                    message = aclWasReset
+                        ? string.Format("Враждебный ACL сброшен, файл обезврежен и перемещён в Карантин ({0}, SHA-256 и OriginalSddl сохранены).", Path.GetFileName(qPath))
+                        : string.Format("Файл обезврежен и перемещён в Карантин ({0}, SHA-256 сохранён).", Path.GetFileName(qPath));
+                    return true;
                 }
-
-                DateTime nowUtc = DateTime.UtcNow;
-                QuarantineEntry created = new QuarantineEntry();
-                created.Id = id;
-                created.QuarantinePath = qPath;
-                created.MetaPath = metaPath;
-                created.OriginalPath = cleanSource;
-                created.Sha256 = sha256Hex;
-                created.SizeBytes = totalSize;
-                created.QuarantinedAtUtc = nowUtc;
-                created.ThreatCategory = SanitizeMetaValue(threatCategory);
-                created.ThreatTitle = SanitizeMetaValue(threatTitle);
-                created.PersistenceAction = SanitizeMetaValue(persistenceAction);
-
-                WriteMetaFile(metaPath, created);
-
-                int delErr;
-                if (!NativeWin32.TryDeleteFile(cleanSource, out delErr))
+                catch (UnauthorizedAccessException ex)
                 {
-                    // Откатываем незавершённый перенос, если оригинал заблокирован
                     TryDeleteQuiet(qPath);
                     TryDeleteQuiet(metaPath);
-                    message = string.Format("Файл заблокирован и не может быть удалён после копирования (код Win32 {0}).", delErr);
+
+                    if (!aclResetAttempted && FormatHelper.IsAdministrator())
+                    {
+                        aclResetAttempted = true;
+                        string sddl;
+                        string aclMsg;
+                        if (AclResetter.TryTakeOwnershipAndClearDenyAces(cleanSource, out sddl, out aclMsg))
+                        {
+                            aclWasReset = true;
+                            originalSddl = sddl ?? "";
+                            continue;
+                        }
+                        message = "Доступ запрещён; сброс ACL не удался: " + aclMsg;
+                        return false;
+                    }
+
+                    message = "Ошибка помещения файла в Карантин: " + ex.Message;
                     return false;
                 }
+                catch (Exception ex)
+                {
+                    TryDeleteQuiet(qPath);
+                    TryDeleteQuiet(metaPath);
+                    message = "Ошибка помещения файла в Карантин: " + ex.Message;
+                    return false;
+                }
+            }
 
-                entry = created;
-                message = string.Format("Файл обезврежен и перемещён в Карантин ({0}, SHA-256 сохранён).", Path.GetFileName(qPath));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                TryDeleteQuiet(qPath);
-                TryDeleteQuiet(metaPath);
-                message = "Ошибка помещения файла в Карантин: " + ex.Message;
-                return false;
-            }
+            message = "Не удалось поместить файл в Карантин после сброса ACL.";
+            return false;
         }
 
         public static List<QuarantineEntry> ListEntries()
@@ -399,21 +453,79 @@ namespace DiskTriage
             bool persistenceHandled = false;
             string persistenceAction = "";
 
-            // 1. Сначала отключаем точку закрепления (если это не просто файл), чтобы сторож не перезапустил процесс
-            if (finding.RemediationKind != SecurityRemediationKind.None &&
-                finding.RemediationKind != SecurityRemediationKind.QuarantineFile &&
-                finding.RemediationKind != SecurityRemediationKind.TerminateProcess)
-            {
-                SecurityRemediationItemResult persistRes = SecurityTriage.ApplySingleRemediationForQuarantine(finding, ct);
-                persistenceHandled = persistRes.Success;
-                persistenceAction = finding.RemediationKind.ToString() + "|" + (finding.RemediationTarget ?? "");
-                steps.Append(persistRes.Success ? "Закрепление отключено. " : ("Закрепление: " + persistRes.Message + " "));
-            }
-
-            // 2. Определяем целевой файл-источник
+            // 1. Определяем целевой файл-источник и возможный seed PID
             string payloadPath = !string.IsNullOrEmpty(finding.PayloadFilePath)
                 ? finding.PayloadFilePath
-                : (finding.RemediationKind == SecurityRemediationKind.QuarantineFile ? finding.RemediationTarget : finding.Path);
+                : ((finding.RemediationKind == SecurityRemediationKind.QuarantineFile ||
+                    finding.RemediationKind == SecurityRemediationKind.ResetFileAclAndQuarantine)
+                    ? finding.RemediationTarget
+                    : finding.Path);
+
+            List<int> seedPids = new List<int>();
+            if (finding.RemediationKind == SecurityRemediationKind.TerminateProcess && !string.IsNullOrEmpty(finding.RemediationTarget))
+            {
+                int seedPid;
+                if (int.TryParse(finding.RemediationTarget.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out seedPid) && seedPid > 4)
+                {
+                    seedPids.Add(seedPid);
+                }
+            }
+
+            // 2. Атомарно замораживаем кластер связанных подозрительных процессов (сторожи не могут перезапустить друг друга или вернуть закрепление)
+            List<int> relatedPids = ct.IsCancellationRequested
+                ? new List<int>()
+                : ProcessFreezer.CollectRelatedSuspiciousPids(payloadPath, seedPids);
+
+            using (FrozenProcessCluster frozen = ProcessFreezer.FreezeCluster(relatedPids))
+            {
+                if (frozen.Entries.Count > 0)
+                {
+                    steps.AppendFormat("Заморожено связанных процессов: {0}. ", frozen.Entries.Count);
+                }
+
+                // 3. Пока кластер заморожен — отключаем точку закрепления
+                if (!ct.IsCancellationRequested &&
+                    finding.RemediationKind != SecurityRemediationKind.None &&
+                    finding.RemediationKind != SecurityRemediationKind.QuarantineFile &&
+                    finding.RemediationKind != SecurityRemediationKind.ResetFileAclAndQuarantine &&
+                    finding.RemediationKind != SecurityRemediationKind.TerminateProcess)
+                {
+                    SecurityRemediationItemResult persistRes = SecurityTriage.ApplySingleRemediationForQuarantine(finding, ct);
+                    persistenceHandled = persistRes.Success;
+                    persistenceAction = finding.RemediationKind.ToString() + "|" + (finding.RemediationTarget ?? "");
+                    steps.Append(persistRes.Success ? "Закрепление отключено. " : ("Закрепление: " + persistRes.Message + " "));
+                }
+
+                // 4. Завершаем замороженный кластер процессов (в finally Dispose() гарантированно вызовет NtResumeProcess для всех незавершённых)
+                if (!ct.IsCancellationRequested && frozen.Entries.Count > 0)
+                {
+                    string freezeKillSummary;
+                    int killed = ProcessFreezer.TerminateFrozenCluster(frozen, out freezeKillSummary);
+                    if (killed > 0 && !string.IsNullOrEmpty(freezeKillSummary))
+                    {
+                        steps.Append(freezeKillSummary + " ");
+                    }
+                }
+
+                // 5. Добиваем оставшиеся некритические процессы-блокировщики через Restart Manager
+                if (!ct.IsCancellationRequested && !string.IsNullOrEmpty(payloadPath) && File.Exists(payloadPath))
+                {
+                    List<LockingProcessInfo> lockers = FileUnlocker.GetLockingProcesses(payloadPath);
+                    for (int i = 0; i < lockers.Count; i++)
+                    {
+                        if (ct.IsCancellationRequested) break;
+                        LockingProcessInfo lp = lockers[i];
+                        if (!lp.IsCriticalSystem)
+                        {
+                            string killMsg;
+                            if (FileUnlocker.TerminateLockingProcess(lp, out killMsg))
+                            {
+                                steps.Append(killMsg + " ");
+                            }
+                        }
+                    }
+                }
+            }
 
             if (string.IsNullOrEmpty(payloadPath) || !File.Exists(payloadPath))
             {
@@ -424,23 +536,7 @@ namespace DiskTriage
                 return res;
             }
 
-            // 3. Проверяем блокирующие процессы через Restart Manager и завершаем некритические
-            List<LockingProcessInfo> lockers = FileUnlocker.GetLockingProcesses(payloadPath);
-            for (int i = 0; i < lockers.Count; i++)
-            {
-                if (ct.IsCancellationRequested) break;
-                LockingProcessInfo lp = lockers[i];
-                if (!lp.IsCriticalSystem)
-                {
-                    string killMsg;
-                    if (FileUnlocker.TerminateLockingProcess(lp, out killMsg))
-                    {
-                        steps.Append(killMsg + " ");
-                    }
-                }
-            }
-
-            // 4. Перемещаем файл в Карантин
+            // 6. Перемещаем файл в Карантин (с автоматическим сбросом враждебного ACL при Access Denied под Администратором)
             QuarantineEntry qEntry;
             string qMsg;
             if (QuarantineFile(payloadPath, finding.Category, finding.Title, persistenceAction, out qEntry, out qMsg))
@@ -451,7 +547,7 @@ namespace DiskTriage
                 return res;
             }
 
-            // 5. Если файл всё ещё заблокирован, пробуем отложенное удаление при перезагрузке (если есть права Админа)
+            // 7. Если файл всё ещё заблокирован, пробуем отложенное удаление при перезагрузке (если есть права Админа)
             string rebootReason;
             if (FormatHelper.IsAdministrator() && FileUnlocker.CanScheduleDeleteOnReboot(payloadPath, out rebootReason))
             {
@@ -471,7 +567,7 @@ namespace DiskTriage
             return res;
         }
 
-        private static void WriteMetaFile(string metaPath, QuarantineEntry entry)
+        private static void WriteMetaFile(string metaPath, QuarantineEntry entry, string originalSddl)
         {
             List<string> lines = new List<string>();
             lines.Add("# DiskTriage Quarantine Metadata");
@@ -483,6 +579,10 @@ namespace DiskTriage
             lines.Add("ThreatCategory=" + entry.ThreatCategory);
             lines.Add("ThreatTitle=" + entry.ThreatTitle);
             lines.Add("PersistenceAction=" + entry.PersistenceAction);
+            if (!string.IsNullOrEmpty(originalSddl))
+            {
+                lines.Add("OriginalSddl=" + SanitizeMetaValue(originalSddl));
+            }
             lines.Add("Encoding=DTQ1_XOR5A");
             File.WriteAllLines(metaPath, lines.ToArray(), new UTF8Encoding(false));
         }

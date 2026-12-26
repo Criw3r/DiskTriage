@@ -187,19 +187,27 @@ namespace DiskTriage
             sb.AppendLine("  </div>");
 
             // Scan diagnostics note
-            if (scan != null && (scan.AccessDeniedCount > 0 || scan.UnaccountedSystemBytes > 5L * 1024 * 1024 * 1024 || (scan.SystemInfo != null && scan.SystemInfo.WinSxSBytes > 0)))
+            if (scan != null && (scan.UsedMftScanner || scan.AccessDeniedCount > 0 || scan.UnaccountedSystemBytes > 5L * 1024 * 1024 * 1024 || (scan.SystemInfo != null && scan.SystemInfo.WinSxSBytes > 0)))
             {
                 sb.AppendLine("  <div class=\"info-note\">");
+                if (scan.UsedMftScanner)
+                {
+                    sb.AppendLine("    <span class=\"tag tag-ok\">MFT</span> Быстрое сканирование выполнено напрямую по NTFS $MFT (<span class=\"mono\">" +
+                        scan.DurationSeconds.ToString("N1", CultureInfo.GetCultureInfo("ru-RU")) + " с</span>).<br/>");
+                }
                 if (scan.SystemInfo != null)
                 {
                     string compactStr = !string.IsNullOrEmpty(scan.SystemInfo.CompactOsStatus)
                         ? (" &bull; CompactOS: " + Escape(scan.SystemInfo.CompactOsStatus))
                         : "";
+                    string usnStr = (scan.UsnInfo != null && scan.UsnInfo.Available)
+                        ? (" &bull; $UsnJrnl: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.UsnInfo.CurrentSizeBytes)) + "</span>")
+                        : "";
                     sb.AppendLine("    <b>Системные зоны:</b> VSS: " + Escape(scan.SystemInfo.VssDetails) +
                         " &bull; WinSxS (hardlinks): <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.WinSxSBytes)) + "</span>" +
                         " &bull; hiberfil: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.HiberfilBytes)) + "</span>" +
                         " &bull; Корзина: <span class=\"mono\">" + Escape(FormatHelper.FormatBytes(scan.SystemInfo.RecycleBinBytes)) + "</span>" +
-                        compactStr + "<br/>");
+                        compactStr + usnStr + "<br/>");
                 }
                 if (scan.UnaccountedSystemBytes > 5L * 1024 * 1024 * 1024)
                 {
@@ -323,7 +331,8 @@ namespace DiskTriage
                 sb.AppendLine("  <div class=\"sec-card\">");
                 sb.AppendLine("    <p><b>Вердикт:</b> " + Escape(security.Verdict) + "</p>");
                 sb.AppendLine("    <p><b>Microsoft Defender:</b> " + Escape(security.DefenderStatusText) + "</p>");
-                sb.AppendLine("    <p><b>Исключения Defender:</b> <span class=\"mono\">" + security.DefenderExclusions.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Записи hosts:</b> <span class=\"mono\">" + security.HostsEntries.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Подозрительные процессы:</b> <span class=\"mono\">" + security.SuspiciousProcesses.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Подозрительные задачи:</b> <span class=\"mono\">" + security.SuspiciousTasks.Count.ToString(CultureInfo.InvariantCulture) + "</span></p>");
+                int suspNetCount = security.SuspiciousConnections != null ? security.SuspiciousConnections.Count : 0;
+                sb.AppendLine("    <p><b>Исключения Defender:</b> <span class=\"mono\">" + security.DefenderExclusions.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Записи hosts:</b> <span class=\"mono\">" + security.HostsEntries.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Подозрительные процессы:</b> <span class=\"mono\">" + security.SuspiciousProcesses.Count.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Внешние TCP:</b> <span class=\"mono\">" + suspNetCount.ToString(CultureInfo.InvariantCulture) + "</span> &bull; <b>Подозрительные задачи:</b> <span class=\"mono\">" + security.SuspiciousTasks.Count.ToString(CultureInfo.InvariantCulture) + "</span></p>");
                 sb.AppendLine("    <p><b>Quick Scan (MpCmdRun):</b> " + Escape(security.QuickScanSummary) + "</p>");
                 if (security.HollowsHunterRun)
                 {
@@ -394,6 +403,61 @@ namespace DiskTriage
                     string cClass = lo.HasSavesWarning ? "tag-warn" : (string.Equals(lo.Confidence, "High", StringComparison.OrdinalIgnoreCase) ? "tag-ok" : "tag-info");
                     string cLabel = string.Equals(lo.Confidence, "High", StringComparison.OrdinalIgnoreCase) ? "ВЫСОКАЯ" : "СРЕДНЯЯ";
                     sb.AppendLine("      <tr><td>" + Escape(lo.FolderName) + "</td><td class=\"path-cell\">" + Escape(lo.FullPath) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(lo.SizeBytes)) + "</td><td><span class=\"tag " + cClass + "\">" + cLabel + "</span></td><td>" + Escape(lo.Note) + "</td></tr>");
+                }
+                sb.AppendLine("    </tbody>");
+                sb.AppendLine("  </table>");
+            }
+
+            // Snapshot Diff section (if previous snapshot exists and folders grew)
+            if (scan != null && scan.SnapshotDiff != null && scan.SnapshotDiff.GrownFolders != null && scan.SnapshotDiff.GrownFolders.Count > 0)
+            {
+                sb.AppendLine("  <h2>Рост диска (сравнение со снимком " + Escape(scan.SnapshotDiff.PreviousSnapshotUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm")) + ")</h2>");
+                sb.AppendLine("  <table>");
+                sb.AppendLine("    <thead><tr><th>Папка</th><th class=\"num\">Было</th><th class=\"num\">Стало</th><th class=\"num\">Прирост</th></tr></thead>");
+                sb.AppendLine("    <tbody>");
+                int diffLimit = Math.Min(15, scan.SnapshotDiff.GrownFolders.Count);
+                for (int i = 0; i < diffLimit; i++)
+                {
+                    FolderDeltaEntry d = scan.SnapshotDiff.GrownFolders[i];
+                    sb.AppendLine("      <tr><td class=\"path-cell\">" + Escape(d.Path) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(d.PreviousBytes)) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(d.CurrentBytes)) + "</td><td class=\"num\"><span class=\"tag tag-warn\">+" + Escape(FormatHelper.FormatBytes(d.DeltaBytes)) + "</span></td></tr>");
+                }
+                sb.AppendLine("    </tbody>");
+                sb.AppendLine("  </table>");
+            }
+
+            // Cold Storage & Unpacked Archives summary
+            if (scan != null && scan.ColdStorageBuckets != null && scan.ColdStorageBuckets.Count > 0)
+            {
+                long totalOver1 = 0;
+                for (int i = 0; i < scan.ColdStorageBuckets.Count; i++) totalOver1 += scan.ColdStorageBuckets[i].BytesOver1Year;
+                if (totalOver1 > 100L * 1024 * 1024)
+                {
+                    sb.AppendLine("  <h2>Холодное хранилище (файлы старше 1–2 лет)</h2>");
+                    sb.AppendLine("  <table>");
+                    sb.AppendLine("    <thead><tr><th>Категория</th><th class=\"num\">Старше 1 года</th><th class=\"num\">Старше 2 лет</th><th class=\"num\">Файлов</th></tr></thead>");
+                    sb.AppendLine("    <tbody>");
+                    for (int i = 0; i < scan.ColdStorageBuckets.Count; i++)
+                    {
+                        ColdStorageBucket b = scan.ColdStorageBuckets[i];
+                        if (b.BytesOver1Year <= 0 && b.BytesOver2Years <= 0) continue;
+                        sb.AppendLine("      <tr><td>" + Escape(b.Category) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(b.BytesOver1Year)) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(b.BytesOver2Years)) + "</td><td class=\"num\">" + b.FileCount.ToString("N0", CultureInfo.GetCultureInfo("ru-RU")) + "</td></tr>");
+                    }
+                    sb.AppendLine("    </tbody>");
+                    sb.AppendLine("  </table>");
+                }
+            }
+
+            if (scan != null && scan.UnpackedArchives != null && scan.UnpackedArchives.Count > 0)
+            {
+                sb.AppendLine("  <h2>Потенциально уже распакованные архивы</h2>");
+                sb.AppendLine("  <table>");
+                sb.AppendLine("    <thead><tr><th>Архив</th><th class=\"num\">Размер архива</th><th>Соседняя папка</th></tr></thead>");
+                sb.AppendLine("    <tbody>");
+                int archLimit = Math.Min(15, scan.UnpackedArchives.Count);
+                for (int i = 0; i < archLimit; i++)
+                {
+                    UnpackedArchiveEntry ua = scan.UnpackedArchives[i];
+                    sb.AppendLine("      <tr><td class=\"path-cell\">" + Escape(ua.ArchivePath) + "</td><td class=\"num\">" + Escape(FormatHelper.FormatBytes(ua.ArchiveBytes)) + "</td><td class=\"path-cell\">" + Escape(ua.MatchingFolderPath) + "</td></tr>");
                 }
                 sb.AppendLine("    </tbody>");
                 sb.AppendLine("  </table>");
